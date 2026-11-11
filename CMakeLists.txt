@@ -53,11 +53,13 @@ endif()
 find_package(ament_cmake REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(nav_msgs REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(pcl_ros REQUIRED)
 find_package(PCL REQUIRED COMPONENTS common io filters segmentation registration)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_eigen REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
@@ -71,6 +73,12 @@ endif()
 
 add_executable(rmcs_localization
     src/main.cc
+    src/localization/global_relocalizer.cc
+    src/localization/relocalizer.cc
+    src/localization/tracker.cc
+    src/mapping/keyframe_graph.cc
+    src/registration/registration.cc
+    src/registration/scan_context.cc
 )
 
 target_include_directories(rmcs_localization PRIVATE
@@ -80,10 +88,12 @@ target_include_directories(rmcs_localization PRIVATE
 
 ament_target_dependencies(rmcs_localization
     geometry_msgs
+    nav_msgs
     pcl_conversions
     pcl_ros
     rclcpp
     sensor_msgs
+    std_srvs
     tf2
     tf2_eigen
     tf2_geometry_msgs

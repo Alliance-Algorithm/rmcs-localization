@@ -1,13 +1,26 @@
+#include "common/lie.hh"
+#include "localization/drift_filter.hh"
+#include "localization/global_relocalizer.hh"
+#include "localization/prior_map.hh"
+#include "localization/relocalizer.hh"
+#include "localization/tracker.hh"
+#include "mapping/keyframe_graph.hh"
+#include "odometry/divergence_monitor.hh"
+#include "odometry/scan_window.hh"
+#include "output/transform_smoother.hh"
 #include "util/convert.hh"
+#include "util/fsm.hh"
 #include "util/logger.hh"
 #include "util/parameter.hh"
 #include "util/service.hh"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <fcntl.h>
 #include <format>
+#include <future>
 #include <memory>
 #include <numbers>
 #include <optional>
@@ -18,196 +31,79 @@
 #include <unistd.h>
 
 #include <geometry_msgs/msg/transform_stamped.hpp>
+#include <nav_msgs/msg/odometry.hpp>
 #include <pcl/common/transforms.h>
-#include <pcl/filters/statistical_outlier_removal.h>
-#include <pcl/filters/voxel_grid.h>
-#include <pcl/io/pcd_io.h>
-#include <pcl/kdtree/kdtree_flann.h>
 #include <pcl_conversions/pcl_conversions.h>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
-#include <small_gicp/ann/kdtree_omp.hpp>
-#include <small_gicp/factors/icp_factor.hpp>
-#include <small_gicp/pcl/pcl_registration.hpp>
-#include <small_gicp/registration/reduction_omp.hpp>
-#include <small_gicp/registration/registration.hpp>
-#include <tf2_ros/static_transform_broadcaster.h>
+#include <std_srvs/srv/trigger.hpp>
+#include <tf2/exceptions.h>
+#include <tf2_eigen/tf2_eigen.hpp>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_broadcaster.h>
+#include <tf2_ros/transform_listener.h>
 
 namespace rmcs {
 
-// 配准引擎：预处理（体素 + 离群点）+ ICP/GICP 配准 + 绕初值的 yaw 粗搜
-// ICP 使用 small_gicp 核心实现（多线程），GICP/VGICP 使用其 PCL 封装
-class Registration {
-public:
-    using PointT = pcl::PointXYZ;
-    using PointCloudT = pcl::PointCloud<PointT>;
-    using Icp = small_gicp::Registration<small_gicp::ICPFactor, small_gicp::ParallelReductionOMP>;
-
-    auto initialize(rclcpp::Node& node) -> void {
-        auto p = util::quick_paramtetr_reader{node};
-
-        type = p("registration.type", std::string{"ICP"});
-        distance_threshold = p("registration.distance_threshold", double{});
-        threads = p("registration.threads", int{});
-        coarse_iterations = p("registration.coarse_iterations", int{});
-        precise_iterations = p("registration.precise_iterations", int{});
-        scan_angle = p("registration.scan_angle", int{});
-        score_threshold = p("registration.score_threshold", double{});
-
-        if (type == "ICP") {
-            // point-to-point ICP：不利用平面结构，平行墙/地面对其无退化
-            icp = std::make_unique<Icp>();
-            icp->reduction.num_threads = threads;
-            icp->rejector.max_dist_sq = distance_threshold * distance_threshold;
-            icp->optimizer.max_iterations = coarse_iterations;
-        } else {
-            auto gicp = std::make_unique<small_gicp::RegistrationPCL<PointT, PointT>>();
-            gicp->setRegistrationType(type);
-            gicp->setNumThreads(threads);
-            gicp->setCorrespondenceRandomness(20);
-            gicp->setMaxCorrespondenceDistance(distance_threshold);
-            gicp->setMaximumIterations(coarse_iterations);
-            registration = std::move(gicp);
-        }
-
-        outlier_removal_filter = std::make_unique<pcl::StatisticalOutlierRemoval<PointT>>();
-        outlier_removal_filter->setMeanK(p("registration.outlier_removal.mean_k", int{}));
-        outlier_removal_filter->setStddevMulThresh(
-            p("registration.outlier_removal.stddev_mul_thresh", double{}));
-
-        voxel_grid_filter = std::make_unique<pcl::VoxelGrid<PointT>>();
-        voxel_grid_filter->setLeafSize(
-            p("registration.voxel_grid.lx", float{}), p("registration.voxel_grid.ly", float{}),
-            p("registration.voxel_grid.lz", float{}));
-    }
-
-    auto register_map(const std::shared_ptr<PointCloudT>& map) -> void {
-        preprocess(map);
-        if (icp) {
-            icp_target = map;
-            icp_target_tree = std::make_shared<small_gicp::KdTree<PointCloudT>>(
-                map, small_gicp::KdTreeBuilderOMP(threads));
-        } else {
-            registration->setInputTarget(map);
-        }
-    }
-
-    auto register_scan(const std::shared_ptr<PointCloudT>& scan) -> void {
-        preprocess(scan);
-        if (icp) {
-            icp_source = scan;
-        } else {
-            registration->setInputSource(scan);
-        }
-    }
-
-    // 绕初值位置做 yaw 粗搜，再用最优角度精配准
-    auto full_match(
-        const std::shared_ptr<PointCloudT>& align, const Eigen::Isometry3f& transformation)
-        -> void {
-        auto score_min = std::numeric_limits<double>::max();
-        auto angle_best = 0;
-
-        set_iterations(coarse_iterations);
-
-        for (auto n = 1; (scan_angle * n / 2) < 181; ++n) {
-            auto angle = static_cast<int>(scan_angle * static_cast<int>(n / 2) * std::pow(-1, n));
-            auto radian =
-                static_cast<float>(static_cast<float>(angle) / 180.0f * std::numbers::pi_v<float>);
-            auto rotation = Eigen::AngleAxisf{radian, Eigen::Vector3f::UnitZ()};
-            auto guess = Eigen::Isometry3d{(transformation * rotation).matrix().cast<double>()};
-
-            const auto [score, result] = align_and_score(align, guess);
-            if (score < score_min) {
-                score_min = score;
-                angle_best = angle;
-                last_transformation = Eigen::Isometry3f{result.matrix().cast<float>()};
-            }
-            if (score < score_threshold) {
-                break;
-            }
-        }
-
-        set_iterations(precise_iterations);
-
-        auto radian =
-            static_cast<float>(static_cast<float>(angle_best) / 180.0f * std::numbers::pi_v<float>);
-        auto rotation = Eigen::AngleAxisf{radian, Eigen::Vector3f::UnitZ()};
-        auto guess = Eigen::Isometry3d{(transformation * rotation).matrix().cast<double>()};
-
-        const auto [score, result] = align_and_score(align, guess);
-        last_score = score;
-        last_transformation = Eigen::Isometry3f{result.matrix().cast<float>()};
-    }
-
-    auto fitness_score() const -> double { return last_score; }
-
-    auto transformation() const -> Eigen::Isometry3f { return last_transformation; }
-
-private:
-    // 返回 {fitness(与 PCL 同语义：内点均方距离), 位姿}
-    auto align_and_score(const std::shared_ptr<PointCloudT>& align, const Eigen::Isometry3d& guess)
-        -> std::pair<double, Eigen::Isometry3d> {
-        if (icp) {
-            const auto result = icp->align(*icp_target, *icp_source, *icp_target_tree, guess);
-            const auto score = result.num_inliers > 0
-                                 ? 2.0 * result.error / static_cast<double>(result.num_inliers)
-                                 : std::numeric_limits<double>::max();
-            return {score, result.T_target_source};
-        }
-        registration->align(*align, Eigen::Matrix4f{guess.matrix().cast<float>()});
-        return {
-            registration->getFitnessScore(),
-            Eigen::Isometry3d{registration->getFinalTransformation().cast<double>()}};
-    }
-
-    auto set_iterations(int iterations) -> void {
-        if (icp) {
-            icp->optimizer.max_iterations = iterations;
-        } else {
-            registration->setMaximumIterations(iterations);
-        }
-    }
-
-    auto preprocess(const std::shared_ptr<PointCloudT>& cloud) -> void {
-        voxel_grid_filter->setInputCloud(cloud);
-        voxel_grid_filter->filter(*cloud);
-        outlier_removal_filter->setInputCloud(cloud);
-        outlier_removal_filter->filter(*cloud);
-    }
-
-    std::string type;
-    std::unique_ptr<pcl::Registration<PointT, PointT, float>> registration;
-    std::unique_ptr<Icp> icp;
-    std::shared_ptr<PointCloudT> icp_target;
-    std::shared_ptr<PointCloudT> icp_source;
-    std::shared_ptr<small_gicp::KdTree<PointCloudT>> icp_target_tree;
-    std::unique_ptr<pcl::StatisticalOutlierRemoval<PointT>> outlier_removal_filter;
-    std::unique_ptr<pcl::VoxelGrid<PointT>> voxel_grid_filter;
-    double distance_threshold{};
-    int threads{};
-    int scan_angle{};
-    int coarse_iterations{};
-    int precise_iterations{};
-    double score_threshold{};
-    double last_score{1.0};
-    Eigen::Isometry3f last_transformation{Eigen::Isometry3f::Identity()};
-};
-
+// 定位节点：只负责接线与调度，算法细节位于各模块
+// - Relocalizer：开局触发 / 跟踪丢失时，在初值附近重定位
+// - GlobalRelocalizer：前端重置后，用 Scan Context 检索候选再重定位
+// - Tracker：周期性配准先验地图并做质量门控
+// - DriftFilter：估计 world -> odom 的漂移，融合配准观测
+// - KeyframeGraph：无先验地图时的关键帧位姿图与回环
+// - DivergenceMonitor：检测 Point-LIO 发散
+// - TransformSmoother：限速输出 world -> odom
+// 配准在工作线程中执行，结果回到 executor 线程处理，避免阻塞 TF 输出
 struct LocalizationNode : rclcpp::Node {
-    using Point = pcl::PointXYZ;
-    using PointCloud = pcl::PointCloud<Point>;
+    using PointCloud = Registration::PointCloud;
     using log = util::Log<[] { return "rmcs_localization"; }>;
+
+    // 一次配准任务的输入与结果，输入随结果一起返回，供 executor 线程继续使用
+    template <typename Result>
+    struct Job {
+        PointCloud scan;
+        Eigen::Isometry3f odom_from_base;
+        Result result;
+    };
+    using RelocalizationJob = Job<std::expected<Registration::Result, std::string>>;
+    using TrackingJob = Job<std::expected<Tracker::Observation, Rejection>>;
+    using MappingJob = Job<std::expected<KeyframeGraph::Update, std::string>>;
+
+    // WAITING：等待开局触发；RESETTING：前端发散或恢复失败，请求 Point-LIO 重置
+    // 有先验地图：RELOCALIZING 在初值附近重定位，TRACKING 持续跟踪，GLOBAL_RELOCALIZING 前端重置后全局重定位
+    // 无先验地图：MAPPING 建关键帧并检测回环，LOOP_RELOCALIZING 前端重置后通过回环接回原有位姿图
+    enum class State {
+        WAITING,
+        RELOCALIZING,
+        TRACKING,
+        RESETTING,
+        GLOBAL_RELOCALIZING,
+        MAPPING,
+        LOOP_RELOCALIZING,
+        END
+    };
 
     struct Config {
         std::string world_frame;
         std::string odom_frame;
+        std::string base_frame;
 
         std::string pointcloud_topic;
+        std::string odometry_topic;
+        std::string reset_service;
+        bool use_prior_map;
         std::string map_path;
 
-        double registration_radius;
-        double accept_score_threshold;
+        double collect_duration;
+        int max_recovery_failures;
+        double tracking_period;
+        double tracking_window;
+        int max_tracking_failures;
+        double keyframe_window;
+        int max_loop_relocalization_attempts;
+
+        double output_period;
+        double output_stamp_offset;
 
         Eigen::Isometry3f initial_world_from_odom_red;
         Eigen::Isometry3f initial_world_from_odom_blue;
@@ -221,12 +117,24 @@ struct LocalizationNode : rclcpp::Node {
 
             world_frame = p("frames.world", std::string{});
             odom_frame = p("frames.odom", std::string{});
+            base_frame = p("frames.base", std::string{});
 
             pointcloud_topic = p("subscription.pointcloud", std::string{});
+            odometry_topic = p("odometry.topic", std::string{});
+            reset_service = p("odometry.reset_service", std::string{});
+            use_prior_map = p("use_prior_map", bool{});
             map_path = p("map_path", std::string{});
 
-            registration_radius = p("registration.initial_map_radius", double{});
-            accept_score_threshold = p("registration.accept_score_threshold", double{});
+            collect_duration = p("relocalization.collect_duration", double{});
+            max_recovery_failures = p("relocalization.max_recovery_failures", int{});
+            tracking_period = p("tracking.period", double{});
+            tracking_window = p("tracking.window_duration", double{});
+            max_tracking_failures = p("tracking.max_failures", int{});
+            keyframe_window = p("loop_closure.keyframe.window_duration", double{});
+            max_loop_relocalization_attempts = p("loop_closure.relocalization_attempts", int{});
+
+            output_period = p("output.period", double{});
+            output_stamp_offset = p("output.stamp_offset", double{});
 
             initial_world_from_odom_red =
                 read_transform(node, "initial_world_to_odom.red.t", "initial_world_to_odom.red.q");
@@ -258,49 +166,184 @@ struct LocalizationNode : rclcpp::Node {
         }
     };
 
-    static constexpr auto kCollectDuration = std::chrono::duration<double>{2.0};
-
-    Registration registration{};
     Config config;
+    std::optional<PriorMap> prior_map; // 无图模式下为空
+    ScanWindow scan_window;
+
+    Relocalizer relocalizer;
+    GlobalRelocalizer global_relocalizer;
+    Tracker tracker;
+    DriftFilter drift_filter;
+    KeyframeGraph keyframe_graph;
+    DivergenceMonitor divergence_monitor;
+    TransformSmoother smoother;
+
+    // 工作线程持有 relocalizer / tracker / keyframe_graph，任务未完成时 executor 线程不访问它们
+    // 声明在模块之后：析构时先等待任务结束，再销毁模块
+    std::future<RelocalizationJob> relocalization_job;
+    std::future<TrackingJob> tracking_job;
+    std::future<MappingJob> mapping_job;
+
+    util::Fsm<State> fsm{State::WAITING};
 
     rclcpp::TimerBase::SharedPtr runtime_timer;
+    rclcpp::TimerBase::SharedPtr output_timer;
     rclcpp::TimerBase::SharedPtr debug_pointcloud_timer;
 
-    std::unique_ptr<tf2_ros::StaticTransformBroadcaster> tf_broadcaster;
+    std::unique_ptr<tf2_ros::Buffer> tf_buffer;
+    std::unique_ptr<tf2_ros::TransformListener> tf_listener;
+    std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster;
 
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr origin_pointcloud_publisher;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr mapped_pointcloud_publisher;
 
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr pointcloud_subscription;
+    rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odometry_subscription;
+    rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr reset_client;
 
     // 重定位触发（FIFO）：导航端向 /tmp/rmcs-localization/relocalize/trigger 写入 "red"/"blue"
-    // FIFO 线程仅置原子 flag，实际状态切换由 executor 线程在 spin_once_runtime 中完成
+    // FIFO 线程仅置原子 flag，实际状态切换由 executor 线程在状态机中完成
     std::thread service_thread;
     std::atomic<bool> stop_service{false};
     std::atomic<int> relocalize_request{0}; // 0=none, 1=red, 2=blue
-    std::string current_mode;               // 仅 executor 线程访问，无竞争
 
-    std::shared_ptr<PointCloud> standard_map = std::make_shared<PointCloud>();
-    std::shared_ptr<PointCloud> latest_scan = std::make_shared<PointCloud>();
+    // 以下状态仅 executor 线程访问，无竞争
+    std::string current_mode;               // red / blue / recovery / global
+    Eigen::Isometry3f relocalization_guess{Eigen::Isometry3f::Identity()};
+    Eigen::Isometry3f world_from_odom{Eigen::Isometry3f::Identity()};
+    Eigen::Isometry3f last_trusted_world_from_base{Eigen::Isometry3f::Identity()};
+    bool localized = false;
+    int tracking_failures = 0;
+    int recovery_failures = 0;
+    int loop_relocalization_attempts = 0;
+    double latest_tracking_stamp = 0.0;
+
+    // 重置前已发出的点云属于旧 odom 系，重置完成后丢弃不晚于该时刻的点云
+    double discard_pointcloud_before = 0.0;
+    bool odometry_reset_pending = false;
+    bool odometry_reset_done = false;
+
     std::shared_ptr<PointCloud> latest_origin_pointcloud = std::make_shared<PointCloud>();
     std::shared_ptr<PointCloud> latest_mapped_pointcloud = std::make_shared<PointCloud>();
-    std::size_t collected_scan_frames = 0;
-
-    // 收集状态：collecting 期间订阅回调积累点云，首帧到达才开始计时
-    bool collecting = false;
-    std::optional<std::chrono::steady_clock::time_point> collect_start_time;
-    std::optional<Eigen::Isometry3f> initial_transform;
 
     LocalizationNode()
         : rclcpp::Node("rmcs_localization", rmcs::util::NodeOptions{})
-        , config(*this) {
-        registration.initialize(*this);
-
-        if (pcl::io::loadPCDFile(config.map_path, *standard_map) == -1) {
-            throw util::runtime_error("failed to load map pcd file");
+        , config(*this)
+        , scan_window(std::max({config.collect_duration, config.tracking_window, config.keyframe_window})) {
+        if (config.use_prior_map) {
+            prior_map.emplace(config.map_path);
+            relocalizer.initialize(*this);
+            global_relocalizer.initialize(*this, *prior_map);
+            tracker.initialize(*this, *prior_map);
+        } else {
+            keyframe_graph.initialize(*this);
         }
+        drift_filter.initialize(*this);
+        divergence_monitor.initialize(*this);
+        smoother.initialize(*this);
 
-        tf_broadcaster = std::make_unique<tf2_ros::StaticTransformBroadcaster>(*this);
+        fsm.use<State::WAITING>([this]() -> State {
+            if (!accept_request()) {
+                return State::WAITING;
+            }
+            return prior_map ? State::RELOCALIZING : start_mapping();
+        });
+        fsm.use<State::RELOCALIZING>([this]() -> State {
+            if (!relocalization_job.valid()) {
+                start_relocalization();
+                return State::RELOCALIZING;
+            }
+            if (!is_ready(relocalization_job)) {
+                return State::RELOCALIZING;
+            }
+            return finish_relocalization(relocalization_job.get());
+        });
+        fsm.use<State::TRACKING>([this]() -> State {
+            if (tracking_job.valid()) {
+                if (!is_ready(tracking_job)) {
+                    return State::TRACKING;
+                }
+                finish_tracking(tracking_job.get());
+            }
+            if (const auto& reason = divergence_monitor.diverged()) {
+                log::error("odometry diverged: %s", reason->c_str());
+                return State::RESETTING;
+            }
+            if (accept_request()) {
+                return State::RELOCALIZING;
+            }
+            if (tracking_failures >= config.max_tracking_failures) {
+                log::warn("tracking lost after %d rejections, start recovery", tracking_failures);
+                current_mode = "recovery";
+                relocalization_guess = world_from_odom;
+                tracking_failures = 0;
+                return State::RELOCALIZING;
+            }
+            start_tracking();
+            return State::TRACKING;
+        });
+        fsm.use<State::RESETTING>(
+            [this] {
+                odometry_reset_done = false;
+                odometry_reset_pending = false;
+                loop_relocalization_attempts = 0;
+            },
+            [this]() -> State {
+                if (odometry_reset_done) {
+                    return prior_map ? State::GLOBAL_RELOCALIZING : State::LOOP_RELOCALIZING;
+                }
+                if (!odometry_reset_pending) {
+                    request_odometry_reset();
+                }
+                return State::RESETTING;
+            });
+        fsm.use<State::GLOBAL_RELOCALIZING>([this]() -> State {
+            if (!relocalization_job.valid()) {
+                if (accept_request()) {
+                    return State::RELOCALIZING;
+                }
+                start_global_relocalization();
+                return State::GLOBAL_RELOCALIZING;
+            }
+            if (!is_ready(relocalization_job)) {
+                return State::GLOBAL_RELOCALIZING;
+            }
+            return finish_global_relocalization(relocalization_job.get());
+        });
+        fsm.use<State::MAPPING>([this]() -> State {
+            if (mapping_job.valid()) {
+                if (!is_ready(mapping_job)) {
+                    return State::MAPPING;
+                }
+                finish_mapping(mapping_job.get());
+            }
+            if (const auto& reason = divergence_monitor.diverged()) {
+                log::error("odometry diverged: %s", reason->c_str());
+                return State::RESETTING;
+            }
+            if (accept_request()) {
+                return start_mapping();
+            }
+            start_keyframe();
+            return State::MAPPING;
+        });
+        fsm.use<State::LOOP_RELOCALIZING>([this]() -> State {
+            if (!mapping_job.valid()) {
+                if (accept_request()) {
+                    return start_mapping();
+                }
+                start_loop_relocalization();
+                return State::LOOP_RELOCALIZING;
+            }
+            if (!is_ready(mapping_job)) {
+                return State::LOOP_RELOCALIZING;
+            }
+            return finish_loop_relocalization(mapping_job.get());
+        });
+
+        tf_buffer = std::make_unique<tf2_ros::Buffer>(get_clock());
+        tf_listener = std::make_unique<tf2_ros::TransformListener>(*tf_buffer);
+        tf_broadcaster = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
         origin_pointcloud_publisher = create_publisher<sensor_msgs::msg::PointCloud2>(
             "/rmcs_localization/origin_pointcloud", 10);
@@ -310,21 +353,25 @@ struct LocalizationNode : rclcpp::Node {
         pointcloud_subscription = create_subscription<sensor_msgs::msg::PointCloud2>(
             config.pointcloud_topic, rclcpp::SensorDataQoS(),
             [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) {
-                if (!collecting) {
+                const auto stamp = rclcpp::Time{msg->header.stamp}.seconds();
+                if (stamp <= discard_pointcloud_before) {
                     return;
                 }
-                if (!collect_start_time.has_value()) {
-                    collect_start_time = std::chrono::steady_clock::now();
-                }
-
                 auto cloud = std::make_shared<PointCloud>();
                 pcl::fromROSMsg(*msg, *cloud);
-                *latest_scan += *cloud;
-                ++collected_scan_frames;
-                log::info(
-                    "collected scan frame #%zu: frame_points=%zu, accumulated_points=%zu",
-                    collected_scan_frames, cloud->size(), latest_scan->size());
+                scan_window.push(stamp, std::move(cloud));
             });
+
+        odometry_subscription = create_subscription<nav_msgs::msg::Odometry>(
+            config.odometry_topic, rclcpp::SensorDataQoS(),
+            [this](const nav_msgs::msg::Odometry::ConstSharedPtr& msg) {
+                const auto& position = msg->pose.pose.position;
+                divergence_monitor.push(
+                    rclcpp::Time{msg->header.stamp}.seconds(),
+                    Eigen::Vector3d{position.x, position.y, position.z});
+            });
+
+        reset_client = create_client<std_srvs::srv::Trigger>(config.reset_service);
 
         service_thread = std::thread{[this] {
             auto service = util::make_service<"relocalize">(
@@ -347,12 +394,16 @@ struct LocalizationNode : rclcpp::Node {
         }};
 
         log::info(
-            "initialized with map=%s, pointcloud_topic=%s, frames=(%s -> %s)",
+            "initialized with map=%s, pointcloud_topic=%s, frames=(%s -> %s -> %s), "
+            "mode=%s, scan context descriptors=%zu",
             config.map_path.c_str(), config.pointcloud_topic.c_str(), config.world_frame.c_str(),
-            config.odom_frame.c_str());
+            config.odom_frame.c_str(), config.base_frame.c_str(),
+            prior_map ? "prior map" : "mapless", global_relocalizer.size());
 
         using namespace std::chrono_literals;
-        runtime_timer = create_wall_timer(50ms, [this] { spin_once_runtime(); });
+        runtime_timer = create_wall_timer(50ms, [this] { fsm.spin_once(); });
+        output_timer = create_wall_timer(
+            std::chrono::duration<double>{config.output_period}, [this] { publish_transform(); });
         debug_pointcloud_timer = create_wall_timer(1s, [this] { publish_debug_pointclouds(); });
     }
 
@@ -362,86 +413,136 @@ struct LocalizationNode : rclcpp::Node {
             service_thread.join();
     }
 
-    auto spin_once_runtime() -> void {
-        // FIFO 线程只置原子 flag，状态切换在此（executor 线程）统一完成，无需任何锁
-        if (const auto request = relocalize_request.exchange(0, std::memory_order_relaxed);
-            request != 0) {
-            const auto mode = request == 1 ? "red" : "blue";
-            if (collecting) {
-                log::warn("ignored %s relocalization request: collection is in progress", mode);
-            } else {
-                log::info("received %s relocalization request", mode);
-                initial_transform = config.initial_world_to_odom(mode);
-                latest_scan = std::make_shared<PointCloud>();
-                collected_scan_frames = 0;
-                collect_start_time.reset();
-                current_mode = mode;
-                collecting = true;
-            }
+    // 取走待处理的触发请求：清空点云窗口，保证重定位只使用触发之后的数据
+    auto accept_request() -> bool {
+        const auto request = relocalize_request.exchange(0, std::memory_order_relaxed);
+        if (request == 0) {
+            return false;
         }
-
-        if (!collecting || !collect_start_time.has_value()) {
-            return;
-        }
-        if (std::chrono::steady_clock::now() - *collect_start_time < kCollectDuration) {
-            return;
-        }
-        collecting = false;
-        log::info(
-            "finished collecting relocalization pointclouds: frames=%zu, points=%zu",
-            collected_scan_frames, latest_scan->size());
-        relocalize_once();
+        current_mode = request == 1 ? "red" : "blue";
+        relocalization_guess = config.initial_world_to_odom(current_mode);
+        scan_window.clear();
+        log::info("received %s relocalization request", current_mode.c_str());
+        return true;
     }
 
-    auto relocalize_once() -> void {
-        // 服务入口已保证 initial_transform 有值
-        const auto initial_guess = *initial_transform;
-        initial_transform.reset();
+    template <typename T>
+    static auto is_ready(const std::future<T>& future) -> bool {
+        return future.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
+    }
 
-        auto center = Eigen::Vector3f{initial_guess.translation()};
-        auto local_map =
-            extract_pointcloud(standard_map, Point{center.x(), center.y(), center.z()});
-        registration.register_map(local_map);
-        latest_origin_pointcloud = local_map;
-
-        registration.register_scan(latest_scan);
-
-        auto aligned = std::make_shared<PointCloud>();
-        registration.full_match(aligned, initial_guess);
-
-        auto mapped_scan = std::make_shared<PointCloud>();
-        pcl::transformPointCloud(
-            *latest_scan, *mapped_scan, registration.transformation().matrix());
-        latest_mapped_pointcloud = mapped_scan;
-
-        // 配准质量验收：fitness 超阈值视为失败，不污染 TF
-        const auto score = registration.fitness_score();
-        log::info(
-            "relocalization fitness score: %.4f (accept threshold: %.4f)", score,
-            config.accept_score_threshold);
-
-        auto localize_success = true;
-        if (score > config.accept_score_threshold) {
-            log::error(
-                "relocalization rejected: fitness score %.4f exceeds accept threshold %.4f", score,
-                config.accept_score_threshold);
-            localize_success = false;
+    auto start_relocalization() -> void {
+        if (!scan_window.covers(config.collect_duration)) {
+            return;
+        }
+        const auto odom_from_base = lookup_odom_from_base(scan_window.latest_stamp());
+        if (!odom_from_base) {
+            return;
         }
 
-        // scan 在 odom 系、地图在 world 系，配准结果即 world->odom，广播一次即可
-        const auto world_from_odom = registration.transformation();
+        auto scan = scan_window.merge(config.collect_duration);
+        log::info("relocalizing (%s) with %zu points", current_mode.c_str(), scan.size());
 
-        auto msg = geometry_msgs::msg::TransformStamped{};
-        msg.header.stamp = now();
-        msg.header.frame_id = config.world_frame;
-        msg.child_frame_id = config.odom_frame;
-        util::convert_orientation(
-            Eigen::Quaternionf{world_from_odom.rotation()}, msg.transform.rotation);
-        util::convert_translation(
-            Eigen::Translation3f{world_from_odom.translation()}, msg.transform.translation);
+        relocalization_job = std::async(
+            std::launch::async, [this, scan = std::move(scan), guess = relocalization_guess,
+                                 odom_from_base = *odom_from_base]() mutable {
+                auto result = relocalizer.relocalize(
+                    *prior_map, scan, guess, odom_from_base.translation());
+                return RelocalizationJob{std::move(scan), odom_from_base, std::move(result)};
+            });
+    }
 
-        if (localize_success)
-            tf_broadcaster->sendTransform(msg);
+    auto finish_relocalization(const RelocalizationJob& job) -> State {
+        latest_origin_pointcloud = relocalizer.local_map();
+        if (!job.result) {
+            log::error("relocalization rejected: %s", job.result.error().c_str());
+            report_relocalization(
+                std::format("FAILED mode={}, {}", current_mode, job.result.error()));
+            if (current_mode != "recovery") {
+                return localized ? State::TRACKING : State::WAITING;
+            }
+            // 恢复连续失败说明里程计已偏出局部重定位的收敛范围，交给前端重置 + 全局重定位
+            if (++recovery_failures >= config.max_recovery_failures) {
+                log::error("recovery failed %d times, reset odometry", recovery_failures);
+                return State::RESETTING;
+            }
+            return State::TRACKING;
+        }
+        apply_relocalization(job, *job.result);
+        return State::TRACKING;
+    }
+
+    // 前端重置后 odom 原点落在重置时的 base_link 处，先用最后可信位姿近似 world->odom，
+    // 并丢弃旧 odom 系下的点云与 TF，避免与新 odom 系混用
+    auto request_odometry_reset() -> void {
+        if (!reset_client->service_is_ready()) {
+            return;
+        }
+        odometry_reset_pending = true;
+        reset_client->async_send_request(
+            std::make_shared<std_srvs::srv::Trigger::Request>(),
+            [this](rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture) {
+                discard_pointcloud_before = now().seconds();
+                scan_window.clear();
+                tf_buffer->clear();
+                world_from_odom = lie::level(last_trusted_world_from_base);
+                smoother.reset(world_from_odom);
+                odometry_reset_done = true;
+                log::warn("odometry reset accepted, waiting for global relocalization");
+            });
+    }
+
+    auto start_global_relocalization() -> void {
+        if (!scan_window.covers(config.collect_duration)) {
+            return;
+        }
+        const auto stamp = scan_window.latest_stamp();
+        const auto odom_from_base = lookup_odom_from_base(stamp);
+        if (!odom_from_base) {
+            return;
+        }
+        current_mode = "global";
+        auto scan = scan_window.merge(config.collect_duration);
+        log::info("global relocalizing with %zu points", scan.size());
+
+        relocalization_job = std::async(
+            std::launch::async,
+            [this, scan = std::move(scan), hint = last_trusted_world_from_base.translation(),
+             odom_from_base = *odom_from_base]() mutable {
+                auto result = global_relocalizer.relocalize(
+                    relocalizer, *prior_map, scan, odom_from_base.translation(), hint);
+                return RelocalizationJob{std::move(scan), odom_from_base, std::move(result)};
+            });
+    }
+
+    auto finish_global_relocalization(const RelocalizationJob& job) -> State {
+        latest_origin_pointcloud = relocalizer.local_map();
+        if (!job.result) {
+            // 换一批新的点云再试：同一位置反复检索得到的候选不会变化
+            log::error("global relocalization rejected: %s", job.result.error().c_str());
+            report_relocalization(std::format("FAILED mode=global, {}", job.result.error()));
+            scan_window.clear();
+            return State::GLOBAL_RELOCALIZING;
+        }
+        apply_relocalization(job, *job.result);
+        return State::TRACKING;
+    }
+
+    auto apply_relocalization(const RelocalizationJob& job, const Registration::Result& result)
+        -> void {
+        const auto& [scan, odom_from_base, _] = job;
+
+        // scan 在 odom 系、地图在 world 系，配准结果即 world->odom
+        // 重定位意味着旧估计不可信，输出直接跳变到新结果
+        world_from_odom = result.transformation;
+        last_trusted_world_from_base = world_from_odom * odom_from_base;
+        drift_filter.reset(world_from_odom, odom_from_base);
+        divergence_monitor.reset();
+        smoother.reset(world_from_odom);
+        localized = true;
+        tracking_failures = 0;
+        recovery_failures = 0;
+        update_mapped_pointcloud(scan);
 
         const auto& R = world_from_odom.rotation();
         const auto t = world_from_odom.translation();
@@ -450,19 +551,189 @@ struct LocalizationNode : rclcpp::Node {
         const auto pitch = std::atan2(-R(2, 0), std::hypot(R(2, 1), R(2, 2))) * deg;
         const auto yaw = std::atan2(R(1, 0), R(0, 0)) * deg;
         log::info(
-            "relocalization result: world_from_odom t=(%.3f, %.3f, %.3f) m, "
+            "relocalization (%s) result: fitness=%.4f, world_from_odom t=(%.3f, %.3f, %.3f) m, "
             "rpy=(%.2f, %.2f, %.2f) deg",
-            t.x(), t.y(), t.z(), roll, pitch, yaw);
+            current_mode.c_str(), result.fitness, t.x(), t.y(), t.z(), roll, pitch, yaw);
+        report_relocalization(std::format(
+            "SUCCESS mode={}, fitness={:.4f}, t=({:.3f}, {:.3f}, {:.3f}) m, yaw={:.2f} deg",
+            current_mode, result.fitness, t.x(), t.y(), t.z(), yaw));
+    }
 
-        // 结果经 FIFO 回传给导航端（导航端未启动时 open 失败，仅本地日志）
-        const auto text = localize_success
-                            ? std::format(
-                                  "SUCCESS mode={}, fitness={:.4f}, t=({:.3f}, {:.3f}, {:.3f}) m, "
-                                  "yaw={:.2f} deg",
-                                  current_mode, score, t.x(), t.y(), t.z(), yaw)
-                            : std::format(
-                                  "FAILED mode={}, fitness={:.4f} exceeds accept threshold {:.4f}",
-                                  current_mode, score, config.accept_score_threshold);
+    // 无图模式以开局 red/blue 初始位姿定义 world，重新触发时从头建图
+    auto start_mapping() -> State {
+        world_from_odom = relocalization_guess;
+        keyframe_graph.reset(world_from_odom);
+        smoother.reset(world_from_odom);
+        divergence_monitor.reset();
+        localized = true;
+        log::info("mapping started (%s)", current_mode.c_str());
+        return State::MAPPING;
+    }
+
+    auto start_keyframe() -> void {
+        if (!scan_window.covers(config.keyframe_window)) {
+            return;
+        }
+        const auto odom_from_base = lookup_odom_from_base(scan_window.latest_stamp());
+        if (!odom_from_base || !keyframe_graph.needs_keyframe(*odom_from_base)) {
+            return;
+        }
+
+        mapping_job = std::async(
+            std::launch::async,
+            [this, scan = scan_window.merge(config.keyframe_window),
+             odom_from_base = *odom_from_base]() mutable {
+                auto result = std::expected<KeyframeGraph::Update, std::string>{
+                    keyframe_graph.add_keyframe(scan, odom_from_base)};
+                return MappingJob{std::move(scan), odom_from_base, std::move(result)};
+            });
+    }
+
+    auto finish_mapping(const MappingJob& job) -> void {
+        const auto& update = *job.result;
+        world_from_odom = update.world_from_odom;
+        last_trusted_world_from_base = world_from_odom * job.odom_from_base;
+        smoother.set_target(world_from_odom);
+        update_mapped_pointcloud(job.scan);
+        if (update.loop) {
+            log::info(
+                "loop closed with keyframe %zu (keyframes=%zu)", *update.loop,
+                keyframe_graph.size());
+        }
+    }
+
+    // 多次找不到回环时，以最后可信位姿近似接续新 odom 系，之后回到走过的地方再由回环修正
+    auto start_loop_relocalization() -> void {
+        if (!scan_window.covers(config.collect_duration)) {
+            return;
+        }
+        const auto odom_from_base = lookup_odom_from_base(scan_window.latest_stamp());
+        if (!odom_from_base) {
+            return;
+        }
+        current_mode = "loop";
+        const auto bridge_on_failure =
+            ++loop_relocalization_attempts >= config.max_loop_relocalization_attempts;
+        auto scan = scan_window.merge(config.collect_duration);
+        log::info(
+            "loop relocalizing with %zu points (attempt %d/%d)", scan.size(),
+            loop_relocalization_attempts, config.max_loop_relocalization_attempts);
+
+        mapping_job = std::async(
+            std::launch::async,
+            [this, scan = std::move(scan), odom_from_base = *odom_from_base,
+             hint = last_trusted_world_from_base.translation(), estimate = world_from_odom,
+             bridge_on_failure]() mutable {
+                auto result = keyframe_graph.relocalize(scan, odom_from_base, hint);
+                if (!result && bridge_on_failure) {
+                    result = keyframe_graph.bridge(scan, odom_from_base, estimate);
+                }
+                return MappingJob{std::move(scan), odom_from_base, std::move(result)};
+            });
+    }
+
+    auto finish_loop_relocalization(const MappingJob& job) -> State {
+        if (!job.result) {
+            log::error("loop relocalization rejected: %s", job.result.error().c_str());
+            scan_window.clear();
+            return State::LOOP_RELOCALIZING;
+        }
+
+        // 新 odom 系与旧估计无关，输出直接跳变
+        world_from_odom = job.result->world_from_odom;
+        last_trusted_world_from_base = world_from_odom * job.odom_from_base;
+        smoother.reset(world_from_odom);
+        divergence_monitor.reset();
+        update_mapped_pointcloud(job.scan);
+        if (job.result->loop) {
+            log::info("loop relocalization joined keyframe %zu", *job.result->loop);
+        } else {
+            log::warn("no loop found, bridged to the last trusted pose");
+        }
+        return State::MAPPING;
+    }
+
+    auto start_tracking() -> void {
+        if (!scan_window.covers(config.tracking_window)) {
+            return;
+        }
+        const auto stamp = scan_window.latest_stamp();
+        if (stamp - latest_tracking_stamp < config.tracking_period) {
+            return;
+        }
+        const auto odom_from_base = lookup_odom_from_base(stamp);
+        if (!odom_from_base) {
+            return;
+        }
+        latest_tracking_stamp = stamp;
+
+        tracking_job = std::async(
+            std::launch::async,
+            [this, scan = scan_window.merge(config.tracking_window), guess = world_from_odom,
+             odom_from_base = *odom_from_base]() mutable {
+                auto result = tracker.track(scan, guess);
+                return TrackingJob{std::move(scan), odom_from_base, std::move(result)};
+            });
+    }
+
+    auto finish_tracking(const TrackingJob& job) -> void {
+        drift_filter.predict(job.odom_from_base);
+        const auto estimate = job.result.and_then([this](const Tracker::Observation& observation) {
+            return drift_filter.update(observation.world_from_odom, observation.information);
+        });
+        if (!estimate) {
+            reject_observation(estimate.error());
+            return;
+        }
+
+        tracking_failures = 0;
+        world_from_odom = *estimate;
+        last_trusted_world_from_base = world_from_odom * job.odom_from_base;
+        smoother.set_target(world_from_odom);
+        update_mapped_pointcloud(job.scan);
+    }
+
+    // 弱观测只说明此刻缺少信息，继续沿用里程计；只有连续冲突才触发恢复重定位
+    auto reject_observation(const Rejection& rejection) -> void {
+        if (rejection.kind == Rejection::Kind::WEAK) {
+            log::warn("weak observation skipped: %s", rejection.reason.c_str());
+            return;
+        }
+        ++tracking_failures;
+        log::warn(
+            "tracking rejected (%d/%d): %s", tracking_failures, config.max_tracking_failures,
+            rejection.reason.c_str());
+    }
+
+    auto lookup_odom_from_base(double stamp) const -> std::optional<Eigen::Isometry3f> {
+        const auto time = tf2::TimePoint{
+            std::chrono::duration_cast<tf2::Duration>(std::chrono::duration<double>{stamp})};
+        try {
+            const auto transform =
+                tf_buffer->lookupTransform(config.odom_frame, config.base_frame, time);
+            return Eigen::Isometry3f{tf2::transformToEigen(transform).matrix().cast<float>()};
+        } catch (const tf2::TransformException& e) {
+            log::warn("failed to lookup odom -> base: %s", e.what());
+            return std::nullopt;
+        }
+    }
+
+    auto publish_transform() -> void {
+        const auto& output = smoother.step(static_cast<float>(config.output_period));
+
+        // 时间戳前推一小段：下游按最新传感器时间查询 world -> odom 时无需等待下一次发布
+        auto msg = geometry_msgs::msg::TransformStamped{};
+        msg.header.stamp = now() + rclcpp::Duration::from_seconds(config.output_stamp_offset);
+        msg.header.frame_id = config.world_frame;
+        msg.child_frame_id = config.odom_frame;
+        util::convert_orientation(Eigen::Quaternionf{output.rotation()}, msg.transform.rotation);
+        util::convert_translation(
+            Eigen::Translation3f{output.translation()}, msg.transform.translation);
+        tf_broadcaster->sendTransform(msg);
+    }
+
+    // 结果经 FIFO 回传给导航端（导航端未启动时 open 失败，仅本地日志）
+    auto report_relocalization(const std::string& text) const -> void {
         if (const auto fd = ::open("/tmp/rmcs-navigation/relocalize/result", O_WRONLY | O_NONBLOCK);
             fd >= 0) {
             std::ignore = ::write(fd, text.data(), text.size());
@@ -472,10 +743,16 @@ struct LocalizationNode : rclcpp::Node {
         }
     }
 
+    auto update_mapped_pointcloud(const PointCloud& scan) -> void {
+        auto mapped = std::make_shared<PointCloud>();
+        pcl::transformPointCloud(scan, *mapped, world_from_odom.matrix());
+        latest_mapped_pointcloud = mapped;
+    }
+
     auto publish_debug_pointclouds() -> void {
         auto stamp = now();
 
-        if (latest_origin_pointcloud && !latest_origin_pointcloud->empty()) {
+        if (!latest_origin_pointcloud->empty()) {
             auto msg = sensor_msgs::msg::PointCloud2{};
             pcl::toROSMsg(*latest_origin_pointcloud, msg);
             msg.header.stamp = stamp;
@@ -483,30 +760,13 @@ struct LocalizationNode : rclcpp::Node {
             origin_pointcloud_publisher->publish(msg);
         }
 
-        if (latest_mapped_pointcloud && !latest_mapped_pointcloud->empty()) {
+        if (!latest_mapped_pointcloud->empty()) {
             auto msg = sensor_msgs::msg::PointCloud2{};
             pcl::toROSMsg(*latest_mapped_pointcloud, msg);
             msg.header.stamp = stamp;
             msg.header.frame_id = config.world_frame;
             mapped_pointcloud_publisher->publish(msg);
         }
-    }
-
-    auto extract_pointcloud(const std::shared_ptr<PointCloud>& pointcloud, Point center) const
-        -> std::shared_ptr<PointCloud> {
-        auto flann_kd_tree = pcl::KdTreeFLANN<Point>{};
-        flann_kd_tree.setInputCloud(pointcloud);
-
-        auto indices = pcl::Indices{};
-        auto distances = std::vector<float>{};
-        flann_kd_tree.radiusSearch(center, config.registration_radius, indices, distances);
-
-        auto search_result = std::make_shared<PointCloud>();
-        search_result->reserve(indices.size());
-        for (const auto index : indices) {
-            search_result->push_back(pointcloud->at(static_cast<std::size_t>(index)));
-        }
-        return search_result;
     }
 };
 

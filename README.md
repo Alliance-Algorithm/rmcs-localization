@@ -1,26 +1,25 @@
 # rmcs_localization
 
-基于点云配准的重定位节点。输入为 `odom` 坐标系下的 SLAM 累积点云，输出为静态 `world -> odom` 变换。
+基于先验地图的定位节点。输入为 `odom` 坐标系下的 Point-LIO 点云与 `odom -> base_link` TF，持续输出动态 `world -> odom` 变换，用于消除里程计累积漂移。
 
 ## 快速开始
 
 ### 1. 构建
 
+除 ROS / PCL / Eigen 外只依赖 small_gicp（FetchContent 编译进 `install/lib`，随 `sync-remote` 同步）。
+
 ```bash
-zsh -lc "build-rmcs"
+zsh -lc "build-rmcs --packages-select rmcs_localization"
 ```
 
 ### 2. 检查配置
 
 默认配置文件位于 `config/localization.yaml`，需要重点确认以下参数：
 
-- `map_path`：待匹配地图的 `.pcd` 文件路径
-- `frames.world`：全局坐标系，默认 `world`
-- `frames.odom`：SLAM 点云所在坐标系，默认 `odom`
+- `map_path`：先验地图 `.pcd` 文件路径
+- `frames.world` / `frames.odom` / `frames.base`：默认 `world` / `odom` / `base_link`
 - `subscription.pointcloud`：输入点云话题，默认 `/cloud_registered_undistort`
 - `initial_world_to_odom.red` / `initial_world_to_odom.blue`：红蓝方的初始 `world -> odom` 位姿
-
-当前实现假设输入点云已经在 `odom` 系下完成累计，不依赖 `base_link` 的 TF 输入。
 
 ### 3. 启动节点
 
@@ -28,23 +27,12 @@ zsh -lc "build-rmcs"
 ros2 launch rmcs_localization launch.py
 ```
 
-节点启动后会：
-
-- 加载 `map_path` 指向的 PCD 地图
-- 订阅 `subscription.pointcloud` 指定的话题
-- 等待重定位服务触发
+节点启动后即按 `output.period` 发布 `world -> odom`（重定位前为单位变换），因此 launch 中不再需要 `world -> odom` 的静态 TF。
 
 ### 4. 触发重定位
 
-红方：
-
 ```bash
 echo red > /tmp/rmcs-localization/relocalize/trigger
-```
-
-蓝方：
-
-```bash
 echo blue > /tmp/rmcs-localization/relocalize/trigger
 ```
 
@@ -52,51 +40,96 @@ echo blue > /tmp/rmcs-localization/relocalize/trigger
 
 ### 5. 查看输出
 
-重定位成功后，节点会发布：
+- 动态 TF：`world -> odom`
+- 调试点云：`/rmcs_localization/origin_pointcloud`，最近一次重定位裁剪出的局部地图
+- 调试点云：`/rmcs_localization/mapped_pointcloud`，最近一次被接受的输入点云映射到 `world` 系的结果
 
-- 静态 TF：`world -> odom`
-- 调试点云：`/rmcs_localization/origin_pointcloud`
-- 调试点云：`/rmcs_localization/mapped_pointcloud`
+## 架构
 
-其中：
+```
+              /cloud_registered_undistort        odom -> base_link (TF)
+                         │                                │
+                    ScanWindow ──────────────┬────────────┘
+                         │                   │
+         ┌───────────────┴───────┐           │
+         ▼                       ▼           ▼
+    Relocalizer               Tracker ──► DriftFilter
+  (yaw 粗搜 + 精配准)      (配准 + 质量门控)  (卡尔曼 + 卡方门控)
+         │                       │           │
+         └─────────── world -> odom ◄────────┘
+                         │
+                 TransformSmoother ──► TF world -> odom
+```
 
-- `origin_pointcloud` 是按初始位姿中心截取出的局部地图
-- `mapped_pointcloud` 是配准完成后映射到 `world` 系下的输入点云
+```
+src/
+├── main.cc          节点：接线与状态机调度
+├── common/          与具体算法无关的公共类型
+├── odometry/        前端（Point-LIO）输入：点云窗口、发散检测
+├── registration/    点云配准与描述子
+├── localization/    先验地图模式：重定位、跟踪、漂移滤波
+├── mapping/         无图模式：关键帧位姿图与回环
+├── output/          world -> odom 输出
+└── util/            ROS 参数、日志、FIFO 服务等工具
+```
 
-## 算法流程
+| 文件 | 职责 |
+|---|---|
+| `main.cc` | 节点：参数、订阅、TF、FIFO 服务、状态机调度；配准在工作线程中执行，不阻塞 TF 输出 |
+| `common/lie.hh` | SE(3) 的 exp / log / 伴随矩阵，漂移滤波与位姿图共用 |
+| `common/rejection.hh` | 跟踪拒绝原因：弱观测（WEAK）与冲突观测（CONFLICT） |
+| `odometry/scan_window.hh` | 按时间戳缓存最近的 `odom` 系点云帧并合并 |
+| `odometry/divergence_monitor.hh` | Point-LIO 发散检测：里程计速度超过底盘能力即判为发散 |
+| `registration/registration.{hh,cc}` | 配准引擎：体素 + 离群点预处理，small_gicp ICP/GICP/VGICP |
+| `registration/scan_context.{hh,cc}` | Scan Context 描述子的生成与带旋转的比较 |
+| `localization/prior_map.hh` | 加载先验 PCD，按半径裁剪局部地图 |
+| `localization/relocalizer.{hh,cc}` | 局部重定位：绕机器人位置做 yaw 粗搜后精配准；也为全局重定位的候选做精配准验收 |
+| `localization/global_relocalizer.{hh,cc}` | 全局重定位：启动时由先验地图按网格生成描述子库，检索候选位置与 yaw 后逐个精配准 |
+| `localization/tracker.{hh,cc}` | 持续跟踪：以当前估计为初值配准整张地图，并做质量门控 |
+| `localization/drift_filter.hh` | 漂移滤波：估计 `world -> odom` 及其协方差，融合配准观测 |
+| `mapping/keyframe_graph.{hh,cc}` | 无图模式：关键帧管理、Scan Context 回环检测 + GICP 验证、稀疏 Gauss-Newton 位姿图优化 |
+| `output/transform_smoother.hh` | 限速逼近目标位姿，避免 TF 跳变 |
 
-### 1. 读取初始解
+## 状态机
 
-收到 `/rmcs_localization/relocalize/red` 或 `/rmcs_localization/relocalize/blue` 请求后，节点从配置读取对应的 `initial_world_to_odom` 作为初始解。
+`use_prior_map` 决定走先验地图模式还是无图模式，两种模式共用 `WAITING` 与 `RESETTING`。
 
-如果已经存在上一轮成功的重定位结果，则优先使用当前保存的 `world -> odom` 作为下一次配准初值。
+- `WAITING`：等待开局触发。
 
-### 2. 收集输入点云
+先验地图模式（`use_prior_map: true`）：
 
-节点进入收集状态后，会在固定时间窗口内累积 `subscription.pointcloud` 的输入点云。当前窗口长度为 `2.0s`。
+- `RELOCALIZING`：清空点云窗口，收集 `relocalization.collect_duration` 秒后执行全局重定位。成功后重置漂移滤波，输出直接跳变到新结果并进入 `TRACKING`；失败时若之前已定位过则回到 `TRACKING`，否则回到 `WAITING`。
+- `TRACKING`：每 `tracking.period` 秒取最近 `tracking.window_duration` 秒的点云做一次跟踪。连续出现 `tracking.max_failures` 次冲突观测后，以当前估计为初值进入恢复重定位（`mode=recovery`）。期间可随时重新触发 red/blue 重定位。
 
-这里的输入点云默认是 SLAM 已经累计完成、并且已经处于 `odom` 坐标系下的点云，因此不再额外查询 `odom -> base_link`。
+- `RESETTING`：跟踪中检测到 Point-LIO 发散，或恢复重定位连续失败 `relocalization.max_recovery_failures` 次后进入。调用 `odometry.reset_service` 让 Point-LIO 以当前位置为原点重新初始化，丢弃旧 `odom` 系下的点云与 TF，输出先用最后可信位姿近似。
+- `GLOBAL_RELOCALIZING`：在新的 `odom` 系下收集点云后做全局重定位，只检索最后可信位置 `global_relocalization.hint_radius` 范围内的描述子（排除场地对称一侧），对前 `candidates` 个候选逐个精配准，取通过验收且 fitness 最优者。失败则换一批新点云重试，期间可随时触发 red/blue 重定位。
 
-### 3. 裁剪局部地图
+无图模式（`use_prior_map: false`）：
 
-节点使用初始解的平移分量作为中心，从全局 PCD 地图中按 `registration.initial_map_radius` 裁剪局部地图，降低后续配准的搜索范围。
+- `MAPPING`：以开局 red/blue 的初始位姿定义 `world`。机器人每走过 `loop_closure.keyframe.distance` 或转过 `keyframe.angle` 就新建关键帧（重力对齐、以 `base_link` 为原点）。新关键帧在当前估计位置 `search_radius` 内、且相隔至少 `min_index_gap` 帧的历史关键帧中按 Scan Context 检索，GICP 验证通过即加入回环边，并对整张位姿图做 Gauss-Newton 优化，`world -> odom` 随之修正。回环边带 DCS 鲁棒核：χ² 按回环噪声叠加两端之间里程计链的累积协方差计算，超过 `dcs_threshold` 后权重下降，误检的回环无法把图拉歪。检测到 Point-LIO 发散时进入 `RESETTING`。
+- `LOOP_RELOCALIZING`：Point-LIO 重置后，在最后可信位置 `relocalization_radius` 内的历史关键帧中找回环，把新 `odom` 系接回原有位姿图。连续 `relocalization_attempts` 次找不到回环时，以最后可信位姿近似接续（只加一条弱约束 `bridge_sigma`），之后回到走过的地方再由回环修正。
 
-### 4. 执行点云配准
+重定位、跟踪和建图的配准都在工作线程中执行，状态机只轮询结果，配准期间 `world -> odom` 照常按 `output.period` 发布。
 
-配准模块会：
+## 跟踪门控
 
-- 对局部地图和输入点云做预处理
-- 使用配置中的迭代次数、体素分辨率、距离阈值等参数进行粗配准和精配准
-- 输出最终的刚体变换结果
+被拒绝的观测分为两类：
 
-由于输入点云本身就在 `odom` 系，配准结果直接解释为 `world -> odom`。
+- 弱观测（WEAK）：只说明此刻信息不足，继续沿用里程计，不计入失败次数。
+  - `tracking.min_points`：预处理后点数过少
+  - 所有方向的观测标准差都超过 `filter.max_observation_sigma`
+- 冲突观测（CONFLICT）：与当前估计矛盾，计入失败次数。
+  - `tracking.min_inlier_ratio`：内点数 / 预处理后的点数
+  - `tracking.max_fitness`：内点均方距离上限
+  - 可观子空间内的马氏距离超过 `filter.chi2_thresholds` 中对应自由度的门限
 
-### 5. 发布重定位结果
+## 漂移滤波
 
-配准成功后，节点会：
+Point-LIO 短时间内很准，误差体现为 `world -> odom` 的缓慢漂移，因此只估计这一个变换。
 
-- 保存新的 `world -> odom`
-- 发布 `world -> odom` 静态 TF
-- 发布局部地图与配准后的调试点云
-
-后续再次触发重定位时，这个结果可以继续作为下一次的初始解。
+- 状态：`world -> odom` 与 6×6 协方差，定义在右乘扰动上，顺序 `[rx, ry, rz, tx, ty, tz]`，与配准 Hessian 一致。
+- 预测：变换不变，协方差按两次跟踪间机器人走过的距离和转过的角度增长（`filter.drift`），静止时不增长。每个跟踪周期都会预测，与观测是否被接受无关。噪声定义在机器人处，经伴随矩阵映射到 `odom` 原点。
+- 观测信息矩阵：配准 Hessian 除以本次配准每自由度的残差方差（配得越好权重越高），再按 `tracking.effective_points` 个独立点折算（抵消点间相关性导致的过度自信）。
+- 更新：对信息矩阵做特征分解，只在标准差不超过 `filter.max_observation_sigma` 的方向上更新。贴墙、走廊等场景只丢弃弱方向，其余方向照常修正。
+- 门控：可观子空间内的马氏距离与对应自由度的卡方分位点比较。长时间没有观测、协方差变大后，允许的修正量自然放宽。
+- 融合结果由 `TransformSmoother` 按 `output.max_translation_rate` / `output.max_rotation_rate` 限速逼近。

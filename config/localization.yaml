@@ -1,5 +1,8 @@
 rmcs_localization:
   ros__parameters:
+    # true：先验地图定位；false：无图模式，以开局 red/blue 初始位姿定义 world，建关键帧并做回环
+    use_prior_map: true
+
     # 正式运行时由 launch/launch.py 以 find-pkg-share 覆盖为包内 map/ 目录，
     # 不依赖开发机绝对路径；此处仅作直接运行节点时的兜底。
     map_path: "/workspaces/RMCS/rmcs_ws/src/rmcs-navigation-deps/rmcs-localization/map/tcd-train.pcd"
@@ -9,30 +12,17 @@ rmcs_localization:
     frames:
       world: "world"
       odom: "odom"
+      base: "base_link"
 
     subscription:
       pointcloud: "/cloud_registered_undistort"
 
-    debug:
-      publish_registration_clouds: true
-
-    registration:
-      type: "ICP"
-      initial_map_radius: 25.0
-      coarse_iterations: 50
-      precise_iterations: 500
-      distance_threshold: 1.0
-      threads: 8
-      scan_angle: 15
-      score_threshold: 0.01
-      accept_score_threshold: 0.05
-      voxel_grid:
-        lx: 0.1
-        ly: 0.1
-        lz: 0.1
-      outlier_removal:
-        mean_k: 20
-        stddev_mul_thresh: 0.5
+    # Point-LIO 发散检测与重置
+    odometry:
+      topic: "/odom"
+      reset_service: "/reset_odometry"
+      max_speed: 5.0 # m/s，水平速度超过底盘能力即判为发散
+      max_vertical_speed: 2.0 # m/s
 
     initial_world_to_odom:
       red:
@@ -41,3 +31,121 @@ rmcs_localization:
       blue:
         t: [20.0, 0.0, 0.0]
         q: [0.0, 0.0, 0.0, 1.0]
+
+    # 全局重定位：开局触发，或跟踪连续失败后的恢复
+    relocalization:
+      collect_duration: 2.0 # s
+      max_recovery_failures: 2 # 恢复重定位连续失败次数，超过后重置 Point-LIO 并全局重定位
+      map_radius: 25.0
+      scan_angle: 15 # deg
+      coarse_iterations: 50
+      precise_iterations: 500
+      score_threshold: 0.01
+      accept_score_threshold: 0.05
+      registration:
+        type: "ICP"
+        distance_threshold: 1.0
+        threads: 8
+        voxel_grid:
+          lx: 0.1
+          ly: 0.1
+          lz: 0.1
+        outlier_removal:
+          mean_k: 20
+          stddev_mul_thresh: 0.5
+
+    # Scan Context 描述子：全局重定位与回环共用
+    scan_context:
+      rings: 20
+      sectors: 60
+      max_radius: 15.0 # m
+      min_height: 0.2 # m，相对地面
+      max_height: 3.0 # m
+      base_height: 0.3 # m，base_link 原点离地高度
+
+    # 全局重定位：Point-LIO 重置后 odom 原点未知，Scan Context 检索候选后精配准（复用 relocalization 的配准参数）
+    global_relocalization:
+      grid_resolution: 1.0 # m，描述子库网格间距
+      hint_radius: 8.0 # m，只在最后可信位置附近检索，排除场地对称一侧
+      candidates: 10
+
+    # 无图模式（use_prior_map: false）的关键帧位姿图与回环；旋转单位 deg，平移单位 m
+    loop_closure:
+      keyframe:
+        window_duration: 1.0 # s，关键帧叠加的点云时长
+        distance: 1.0 # m，与上一关键帧相距超过此值即新建关键帧
+        angle: 30.0 # deg
+        voxel: 0.2 # m，关键帧点云降采样
+      min_index_gap: 10 # 只与至少相隔这么多帧的历史关键帧形成回环
+      search_radius: 5.0 # m，以当前估计位置为中心检索回环
+      relocalization_radius: 8.0 # m，Point-LIO 重置后以最后可信位置为中心检索
+      relocalization_attempts: 3 # 找不到回环时重试次数，用尽后以最后可信位姿接续
+      max_descriptor_distance: 0.4
+      verify_candidates: 5
+      iterations: 30
+      max_fitness: 0.05
+      min_inlier_ratio: 0.5
+      optimization_iterations: 20
+      # 回环边 DCS 鲁棒核参数 Φ：χ² 按回环噪声叠加两端里程计链累积协方差计算，χ² 超过 Φ 后权重开始下降
+      dcs_threshold: 16.81 # 6 自由度 99% 分位点
+      min_odometry_sigma:
+        rotation: 0.2
+        translation: 0.02
+      loop_sigma:
+        rotation: 1.0
+        translation: 0.05
+      bridge_sigma:
+        rotation: 10.0
+        translation: 1.0
+      registration:
+        type: "GICP"
+        distance_threshold: 1.0
+        threads: 8
+        voxel_grid:
+          lx: 0.2
+          ly: 0.2
+          lz: 0.2
+        outlier_removal:
+          mean_k: 20
+          stddev_mul_thresh: 1.0
+
+    # 持续跟踪：周期性将最近点云配准到整张先验地图
+    tracking:
+      period: 0.3 # s
+      window_duration: 0.5 # s
+      iterations: 30
+      max_failures: 10 # 连续冲突次数，超过后触发恢复重定位；弱观测不计入
+      min_points: 300 # 预处理后点数低于此视为弱观测
+      min_inlier_ratio: 0.5
+      max_fitness: 0.05
+      effective_points: 4.0 # 配准约束折算的独立点数，越大越信任配准
+      registration:
+        type: "GICP"
+        distance_threshold: 0.5
+        threads: 8
+        voxel_grid:
+          lx: 0.2
+          ly: 0.2
+          lz: 0.2
+        outlier_removal:
+          mean_k: 20
+          stddev_mul_thresh: 1.0
+
+    # 漂移滤波：旋转单位 deg，平移单位 m
+    filter:
+      initial_sigma: # 重定位结果的不确定度
+        rotation: 1.0
+        translation: 0.1
+      drift: # 运动 1 m 或转过 1 rad 累积的漂移标准差，方差随运动量线性增长
+        translation_per_meter: 0.02
+        rotation_per_meter: 0.1
+        rotation_per_radian: 0.2
+      max_observation_sigma: 0.1 # 观测标准差大于此的方向视为不可观（m，或 rad）
+      chi2_thresholds: [6.63, 9.21, 11.34, 13.28, 15.09, 16.81] # 1~6 自由度 99% 分位点
+
+    # world -> odom 输出
+    output:
+      period: 0.02 # s
+      stamp_offset: 0.1 # s
+      max_translation_rate: 0.5 # m/s
+      max_rotation_rate: 5.0 # deg/s
