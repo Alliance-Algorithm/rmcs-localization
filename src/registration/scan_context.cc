@@ -1,5 +1,4 @@
 #include "registration/scan_context.hh"
-#include "util/parameter.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -7,18 +6,6 @@
 #include <numbers>
 
 namespace rmcs {
-
-auto ScanContext::read_config(rclcpp::Node& node) -> Config {
-    auto p = util::quick_paramtetr_reader{node};
-    return {
-        .rings = p("scan_context.rings", int{}),
-        .sectors = p("scan_context.sectors", int{}),
-        .max_radius = p("scan_context.max_radius", float{}),
-        .min_height = p("scan_context.min_height", float{}),
-        .max_height = p("scan_context.max_height", float{}),
-        .base_height = p("scan_context.base_height", float{}),
-    };
-}
 
 auto ScanContext::make(const PointCloud& cloud, const Eigen::Vector3f& origin, const Config& config)
     -> Descriptor {

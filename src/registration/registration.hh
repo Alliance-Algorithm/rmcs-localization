@@ -5,7 +5,6 @@
 #include <Eigen/Geometry>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
-#include <rclcpp/node.hpp>
 
 #include <string>
 
@@ -20,6 +19,17 @@ public:
     using PointCloud = pcl::PointCloud<pcl::PointXYZ>;
     using Hessian = Eigen::Matrix<double, 6, 6>;
 
+    struct Config {
+        std::string type{"ICP"};
+        double distance_threshold{1.0};
+        int threads{4};
+        float voxel_lx{0.1f};
+        float voxel_ly{0.1f};
+        float voxel_lz{0.1f};
+        int outlier_mean_k{20};
+        double outlier_stddev_mul_thresh{1.0};
+    };
+
     struct Result {
         Eigen::Isometry3f transformation;
         double fitness;      // 与 PCL 同语义：内点均方距离
@@ -29,8 +39,7 @@ public:
         Hessian hessian;     // 顺序 [rx, ry, rz, tx, ty, tz]，定义在右乘扰动 T * Exp(d) 上
     };
 
-    // 参数从 `<prefix>.*` 读取，重定位与跟踪各用一套配置
-    auto initialize(rclcpp::Node& node, const std::string& prefix) -> void;
+    auto initialize(const Config& config) -> void;
 
     // 输入点云拷贝后再预处理，不修改调用方数据
     auto register_map(const PointCloud& map) -> void;

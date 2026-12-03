@@ -2,17 +2,14 @@
 
 #include "common/lie.hh"
 #include "common/rejection.hh"
-#include "util/parameter.hh"
 
 #include <Eigen/Cholesky>
 #include <Eigen/Eigenvalues>
 #include <Eigen/Geometry>
-#include <rclcpp/node.hpp>
 
 #include <cmath>
 #include <expected>
 #include <format>
-#include <numbers>
 #include <vector>
 
 namespace rmcs {
@@ -26,17 +23,25 @@ public:
     using Vector6 = lie::Vector6;
     using Matrix6 = lie::Matrix6;
 
-    auto initialize(rclcpp::Node& node) -> void {
-        auto p = util::quick_paramtetr_reader{node};
-        constexpr auto rad = std::numbers::pi / 180.0;
+    // 角度单位均为 rad，距离单位均为 m
+    struct Config {
+        double initial_rotation_sigma{};
+        double initial_translation_sigma{};
+        double translation_drift_per_meter{};
+        double rotation_drift_per_meter{};
+        double rotation_drift_per_radian{};
+        double max_observation_sigma{};
+        std::vector<double> chi2_thresholds;
+    };
 
-        initial_rotation_sigma = p("filter.initial_sigma.rotation", double{}) * rad;
-        initial_translation_sigma = p("filter.initial_sigma.translation", double{});
-        translation_drift_per_meter = p("filter.drift.translation_per_meter", double{});
-        rotation_drift_per_meter = p("filter.drift.rotation_per_meter", double{}) * rad;
-        rotation_drift_per_radian = p("filter.drift.rotation_per_radian", double{}) * rad;
-        max_observation_sigma = p("filter.max_observation_sigma", double{});
-        chi2_thresholds = p("filter.chi2_thresholds", std::vector<double>{});
+    auto initialize(const Config& config) -> void {
+        initial_rotation_sigma = config.initial_rotation_sigma;
+        initial_translation_sigma = config.initial_translation_sigma;
+        translation_drift_per_meter = config.translation_drift_per_meter;
+        rotation_drift_per_meter = config.rotation_drift_per_meter;
+        rotation_drift_per_radian = config.rotation_drift_per_radian;
+        max_observation_sigma = config.max_observation_sigma;
+        chi2_thresholds = config.chi2_thresholds;
     }
 
     // 以重定位结果重新初始化：旧估计建立在已失效的 world -> odom 上，不再保留

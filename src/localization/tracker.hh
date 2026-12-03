@@ -5,8 +5,8 @@
 #include "registration/registration.hh"
 
 #include <Eigen/Geometry>
-#include <rclcpp/node.hpp>
 
+#include <cstddef>
 #include <expected>
 
 namespace rmcs {
@@ -18,12 +18,21 @@ public:
     using PointCloud = Registration::PointCloud;
     using Information = Eigen::Matrix<double, 6, 6>;
 
+    struct Config {
+        Registration::Config registration;
+        int iterations{30};
+        std::size_t min_points{300};
+        double min_inlier_ratio{0.5};
+        double max_fitness{0.1};
+        double effective_points{4.0};
+    };
+
     struct Observation {
         Eigen::Isometry3f world_from_odom;
         Information information; // 定义在 world -> odom 的右乘扰动上，顺序 [rx, ry, rz, tx, ty, tz]
     };
 
-    auto initialize(rclcpp::Node& node, const PriorMap& map) -> void;
+    auto initialize(const Config& config, const PriorMap& map) -> void;
 
     auto track(const PointCloud& scan, const Eigen::Isometry3f& world_from_odom)
         -> std::expected<Observation, Rejection>;

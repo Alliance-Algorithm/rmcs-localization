@@ -1,5 +1,4 @@
 #include "localization/global_relocalizer.hh"
-#include "util/parameter.hh"
 
 #include <pcl/filters/voxel_grid.h>
 
@@ -26,13 +25,11 @@ struct Cell {
 
 } // namespace
 
-auto GlobalRelocalizer::initialize(rclcpp::Node& node, const PriorMap& map) -> void {
-    auto p = util::quick_paramtetr_reader{node};
-
-    descriptor_config = ScanContext::read_config(node);
-    hint_radius = p("global_relocalization.hint_radius", float{});
-    candidates = static_cast<std::size_t>(p("global_relocalization.candidates", int{}));
-    const auto resolution = p("global_relocalization.grid_resolution", float{});
+auto GlobalRelocalizer::initialize(const Config& config, const PriorMap& map) -> void {
+    descriptor_config = config.descriptor;
+    hint_radius = config.hint_radius;
+    candidates = config.candidates;
+    const auto resolution = config.grid_resolution;
 
     auto cloud = PointCloud{};
     auto voxel_grid = pcl::VoxelGrid<pcl::PointXYZ>{};

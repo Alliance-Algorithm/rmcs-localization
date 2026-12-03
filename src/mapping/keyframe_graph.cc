@@ -1,5 +1,4 @@
 #include "mapping/keyframe_graph.hh"
-#include "util/parameter.hh"
 
 #include <Eigen/SparseCholesky>
 #include <Eigen/SparseCore>
@@ -15,8 +14,6 @@
 namespace rmcs {
 
 namespace {
-
-constexpr auto kRadian = std::numbers::pi / 180.0;
 
 auto to_double(const Eigen::Isometry3f& transform) -> Eigen::Isometry3d {
     return Eigen::Isometry3d{transform.matrix().cast<double>()};
@@ -34,39 +31,34 @@ auto diagonal_covariance(double rotation_sigma, double translation_sigma) -> lie
 
 } // namespace
 
-auto KeyframeGraph::initialize(rclcpp::Node& node) -> void {
-    auto p = util::quick_paramtetr_reader{node};
+auto KeyframeGraph::initialize(const Config& config) -> void {
+    registration.initialize(config.registration);
+    descriptor_config = config.descriptor;
 
-    registration.initialize(node, "loop_closure.registration");
-    descriptor_config = ScanContext::read_config(node);
+    keyframe_distance = config.keyframe_distance;
+    keyframe_angle = config.keyframe_angle;
+    keyframe_voxel = config.keyframe_voxel;
+    min_index_gap = config.min_index_gap;
+    search_radius = config.search_radius;
+    relocalization_radius = config.relocalization_radius;
+    max_descriptor_distance = config.max_descriptor_distance;
+    verify_candidates = config.verify_candidates;
+    registration_iterations = config.registration_iterations;
+    max_fitness = config.max_fitness;
+    min_inlier_ratio = config.min_inlier_ratio;
+    optimization_iterations = config.optimization_iterations;
+    dcs_threshold = config.dcs_threshold;
 
-    keyframe_distance = p("loop_closure.keyframe.distance", double{});
-    keyframe_angle = p("loop_closure.keyframe.angle", double{}) * kRadian;
-    keyframe_voxel = p("loop_closure.keyframe.voxel", float{});
-    min_index_gap = static_cast<std::size_t>(p("loop_closure.min_index_gap", int{}));
-    search_radius = p("loop_closure.search_radius", double{});
-    relocalization_radius = p("loop_closure.relocalization_radius", double{});
-    max_descriptor_distance = p("loop_closure.max_descriptor_distance", float{});
-    verify_candidates = static_cast<std::size_t>(p("loop_closure.verify_candidates", int{}));
-    registration_iterations = p("loop_closure.iterations", int{});
-    max_fitness = p("loop_closure.max_fitness", double{});
-    min_inlier_ratio = p("loop_closure.min_inlier_ratio", double{});
-    optimization_iterations = p("loop_closure.optimization_iterations", int{});
-    dcs_threshold = p("loop_closure.dcs_threshold", double{});
+    translation_drift_per_meter = config.translation_drift_per_meter;
+    rotation_drift_per_meter = config.rotation_drift_per_meter;
+    rotation_drift_per_radian = config.rotation_drift_per_radian;
+    min_translation_sigma = config.min_translation_sigma;
+    min_rotation_sigma = config.min_rotation_sigma;
 
-    // 里程计边的噪声与漂移滤波共用同一套 Point-LIO 漂移模型
-    translation_drift_per_meter = p("filter.drift.translation_per_meter", double{});
-    rotation_drift_per_meter = p("filter.drift.rotation_per_meter", double{}) * kRadian;
-    rotation_drift_per_radian = p("filter.drift.rotation_per_radian", double{}) * kRadian;
-    min_translation_sigma = p("loop_closure.min_odometry_sigma.translation", double{});
-    min_rotation_sigma = p("loop_closure.min_odometry_sigma.rotation", double{}) * kRadian;
-
-    loop_covariance = diagonal_covariance(
-        p("loop_closure.loop_sigma.rotation", double{}) * kRadian,
-        p("loop_closure.loop_sigma.translation", double{}));
-    bridge_covariance = diagonal_covariance(
-        p("loop_closure.bridge_sigma.rotation", double{}) * kRadian,
-        p("loop_closure.bridge_sigma.translation", double{}));
+    loop_covariance =
+        diagonal_covariance(config.loop_rotation_sigma, config.loop_translation_sigma);
+    bridge_covariance =
+        diagonal_covariance(config.bridge_rotation_sigma, config.bridge_translation_sigma);
 }
 
 auto KeyframeGraph::reset(const Eigen::Isometry3f& world_from_odom) -> void {

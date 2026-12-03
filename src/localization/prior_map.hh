@@ -1,7 +1,5 @@
 #pragma once
 
-#include "util/logger.hh"
-
 #include <Eigen/Geometry>
 #include <pcl/io/pcd_io.h>
 #include <pcl/kdtree/kdtree_flann.h>
@@ -9,6 +7,7 @@
 #include <pcl/point_types.h>
 
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 namespace rmcs {
@@ -21,7 +20,7 @@ public:
 
     explicit PriorMap(const std::string& path) {
         if (pcl::io::loadPCDFile(path, *map) == -1) {
-            throw util::runtime_error("failed to load map pcd file");
+            throw std::runtime_error("failed to load map pcd file");
         }
         kdtree.setInputCloud(map);
     }

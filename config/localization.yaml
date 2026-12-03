@@ -23,6 +23,8 @@ rmcs_localization:
       reset_service: "/reset_odometry"
       max_speed: 5.0 # m/s，水平速度超过底盘能力即判为发散
       max_vertical_speed: 2.0 # m/s
+      min_dt: 0.02 # s，速度差分最小时间间隔，避免高频抖动放大
+      min_violations: 3 # 连续超限次数，防止单帧毛刺误触发重置
 
     initial_world_to_odom:
       red:
@@ -41,7 +43,8 @@ rmcs_localization:
       coarse_iterations: 50
       precise_iterations: 500
       score_threshold: 0.01
-      accept_score_threshold: 0.05
+      accept_score_threshold: 0.1
+      min_inlier_ratio: 0.5
       registration:
         type: "ICP"
         distance_threshold: 1.0
@@ -61,7 +64,7 @@ rmcs_localization:
       max_radius: 15.0 # m
       min_height: 0.2 # m，相对地面
       max_height: 3.0 # m
-      base_height: 0.3 # m，base_link 原点离地高度
+      base_height: 0.01 # m，base_link 原点离地高度
 
     # 全局重定位：Point-LIO 重置后 odom 原点未知，Scan Context 检索候选后精配准（复用 relocalization 的配准参数）
     global_relocalization:
@@ -117,7 +120,7 @@ rmcs_localization:
       max_failures: 10 # 连续冲突次数，超过后触发恢复重定位；弱观测不计入
       min_points: 300 # 预处理后点数低于此视为弱观测
       min_inlier_ratio: 0.5
-      max_fitness: 0.05
+      max_fitness: 0.1
       effective_points: 4.0 # 配准约束折算的独立点数，越大越信任配准
       registration:
         type: "GICP"
@@ -141,7 +144,7 @@ rmcs_localization:
         rotation_per_meter: 0.1
         rotation_per_radian: 0.2
       max_observation_sigma: 0.1 # 观测标准差大于此的方向视为不可观（m，或 rad）
-      chi2_thresholds: [6.63, 9.21, 11.34, 13.28, 15.09, 16.81] # 1~6 自由度 99% 分位点
+      chi2_thresholds: [13.3, 18.4, 22.7, 26.6, 30.2, 33.6] # 1~6 自由度，约 99.9% 分位点
 
     # world -> odom 输出
     output:

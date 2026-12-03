@@ -1,22 +1,19 @@
 #include "localization/tracker.hh"
-#include "util/parameter.hh"
 
 #include <format>
 
 namespace rmcs {
 
-auto Tracker::initialize(rclcpp::Node& node, const PriorMap& map) -> void {
-    auto p = util::quick_paramtetr_reader{node};
-
+auto Tracker::initialize(const Config& config, const PriorMap& map) -> void {
     // 跟踪初值足够准，直接使用整张地图，kd-tree 只需在启动时构建一次
-    registration.initialize(node, "tracking.registration");
+    registration.initialize(config.registration);
     registration.register_map(map.cloud());
 
-    iterations = p("tracking.iterations", int{});
-    min_points = static_cast<std::size_t>(p("tracking.min_points", int{}));
-    min_inlier_ratio = p("tracking.min_inlier_ratio", double{});
-    max_fitness = p("tracking.max_fitness", double{});
-    effective_points = p("tracking.effective_points", double{});
+    iterations = config.iterations;
+    min_points = config.min_points;
+    min_inlier_ratio = config.min_inlier_ratio;
+    max_fitness = config.max_fitness;
+    effective_points = config.effective_points;
 }
 
 auto Tracker::track(const PointCloud& scan, const Eigen::Isometry3f& world_from_odom)

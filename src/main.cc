@@ -1,3 +1,4 @@
+#include "app/config.hh"
 #include "common/lie.hh"
 #include "localization/drift_filter.hh"
 #include "localization/global_relocalizer.hh"
@@ -83,90 +84,7 @@ struct LocalizationNode : rclcpp::Node {
         END
     };
 
-    struct Config {
-        std::string world_frame;
-        std::string odom_frame;
-        std::string base_frame;
-
-        std::string pointcloud_topic;
-        std::string odometry_topic;
-        std::string reset_service;
-        bool use_prior_map;
-        std::string map_path;
-
-        double collect_duration;
-        int max_recovery_failures;
-        double tracking_period;
-        double tracking_window;
-        int max_tracking_failures;
-        double keyframe_window;
-        int max_loop_relocalization_attempts;
-
-        double output_period;
-        double output_stamp_offset;
-
-        Eigen::Isometry3f initial_world_from_odom_red;
-        Eigen::Isometry3f initial_world_from_odom_blue;
-
-        auto initial_world_to_odom(std::string_view mode) const -> const Eigen::Isometry3f& {
-            return mode == "red" ? initial_world_from_odom_red : initial_world_from_odom_blue;
-        }
-
-        explicit Config(rclcpp::Node& node) {
-            auto p = util::quick_paramtetr_reader{node};
-
-            world_frame = p("frames.world", std::string{});
-            odom_frame = p("frames.odom", std::string{});
-            base_frame = p("frames.base", std::string{});
-
-            pointcloud_topic = p("subscription.pointcloud", std::string{});
-            odometry_topic = p("odometry.topic", std::string{});
-            reset_service = p("odometry.reset_service", std::string{});
-            use_prior_map = p("use_prior_map", bool{});
-            map_path = p("map_path", std::string{});
-
-            collect_duration = p("relocalization.collect_duration", double{});
-            max_recovery_failures = p("relocalization.max_recovery_failures", int{});
-            tracking_period = p("tracking.period", double{});
-            tracking_window = p("tracking.window_duration", double{});
-            max_tracking_failures = p("tracking.max_failures", int{});
-            keyframe_window = p("loop_closure.keyframe.window_duration", double{});
-            max_loop_relocalization_attempts = p("loop_closure.relocalization_attempts", int{});
-
-            output_period = p("output.period", double{});
-            output_stamp_offset = p("output.stamp_offset", double{});
-
-            initial_world_from_odom_red =
-                read_transform(node, "initial_world_to_odom.red.t", "initial_world_to_odom.red.q");
-            initial_world_from_odom_blue = read_transform(
-                node, "initial_world_to_odom.blue.t", "initial_world_to_odom.blue.q");
-        }
-
-    private:
-        static auto read_transform(
-            rclcpp::Node& node, const char* translation_key, const char* orientation_key)
-            -> Eigen::Isometry3f {
-            auto p = util::quick_paramtetr_reader{node};
-            auto translation_values = p(translation_key, std::vector<double>{});
-            auto orientation_values = p(orientation_key, std::vector<double>{});
-            auto translation = Eigen::Translation3f{
-                static_cast<float>(translation_values[0]),
-                static_cast<float>(translation_values[1]),
-                static_cast<float>(translation_values[2]),
-            };
-            auto orientation =
-                Eigen::Quaternionf{
-                    static_cast<float>(orientation_values[0]),
-                    static_cast<float>(orientation_values[1]),
-                    static_cast<float>(orientation_values[2]),
-                    static_cast<float>(orientation_values[3]),
-                }
-                    .normalized();
-            return translation * orientation;
-        }
-    };
-
-    Config config;
+    app::NodeConfig config;
     std::optional<PriorMap> prior_map; // 无图模式下为空
     ScanWindow scan_window;
 
@@ -228,19 +146,19 @@ struct LocalizationNode : rclcpp::Node {
 
     LocalizationNode()
         : rclcpp::Node("rmcs_localization", rmcs::util::NodeOptions{})
-        , config(*this)
+        , config(app::load_node_config(*this))
         , scan_window(std::max({config.collect_duration, config.tracking_window, config.keyframe_window})) {
         if (config.use_prior_map) {
             prior_map.emplace(config.map_path);
-            relocalizer.initialize(*this);
-            global_relocalizer.initialize(*this, *prior_map);
-            tracker.initialize(*this, *prior_map);
+            relocalizer.initialize(config.relocalizer);
+            global_relocalizer.initialize(config.global_relocalizer, *prior_map);
+            tracker.initialize(config.tracker, *prior_map);
         } else {
-            keyframe_graph.initialize(*this);
+            keyframe_graph.initialize(config.keyframe_graph);
         }
-        drift_filter.initialize(*this);
-        divergence_monitor.initialize(*this);
-        smoother.initialize(*this);
+        drift_filter.initialize(config.drift_filter);
+        divergence_monitor.initialize(config.divergence_monitor);
+        smoother.initialize(config.smoother);
 
         fsm.use<State::WAITING>([this]() -> State {
             if (!accept_request()) {
@@ -706,8 +624,9 @@ struct LocalizationNode : rclcpp::Node {
     }
 
     auto lookup_odom_from_base(double stamp) const -> std::optional<Eigen::Isometry3f> {
-        const auto time = tf2::TimePoint{
-            std::chrono::duration_cast<tf2::Duration>(std::chrono::duration<double>{stamp})};
+        // 浮点转纳秒会略晚于真实时间戳，与最新数据恰好相等时 tf2 判为向未来外推
+        const auto time = tf2::TimePoint{std::chrono::duration_cast<tf2::Duration>(
+            std::chrono::duration<double>{stamp - 1e-3})};
         try {
             const auto transform =
                 tf_buffer->lookupTransform(config.odom_frame, config.base_frame, time);

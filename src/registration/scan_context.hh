@@ -3,7 +3,6 @@
 #include <Eigen/Core>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
-#include <rclcpp/node.hpp>
 
 #include <utility>
 
@@ -24,8 +23,6 @@ public:
         float max_height;
         float base_height; // base_link 原点离地高度，机器人处生成描述子时用于确定地面原点
     };
-
-    static auto read_config(rclcpp::Node& node) -> Config;
 
     static auto make(const PointCloud& cloud, const Eigen::Vector3f& origin, const Config& config)
         -> Descriptor;

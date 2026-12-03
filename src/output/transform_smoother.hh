@@ -1,20 +1,20 @@
 #pragma once
 
-#include "util/parameter.hh"
-
 #include <Eigen/Geometry>
-#include <numbers>
 
 namespace rmcs {
 
 // 输出平滑：world -> odom 以限速方式逼近目标，避免 TF 跳变冲击 costmap 与控制器
 class TransformSmoother {
 public:
-    auto initialize(rclcpp::Node& node) -> void {
-        auto p = util::quick_paramtetr_reader{node};
-        max_translation_rate = p("output.max_translation_rate", float{});
-        max_rotation_rate =
-            p("output.max_rotation_rate", float{}) / 180.0f * std::numbers::pi_v<float>;
+    struct Config {
+        float max_translation_rate{0.5f}; // m/s
+        float max_rotation_rate{0.1f};    // rad/s
+    };
+
+    auto initialize(const Config& config) -> void {
+        max_translation_rate = config.max_translation_rate;
+        max_rotation_rate = config.max_rotation_rate;
     }
 
     // 直接跳到目标：重定位后旧的 world -> odom 已不可信，无需平滑过渡

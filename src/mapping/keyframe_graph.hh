@@ -5,8 +5,8 @@
 #include "registration/scan_context.hh"
 
 #include <Eigen/Geometry>
-#include <rclcpp/node.hpp>
 
+#include <cstddef>
 #include <expected>
 #include <memory>
 #include <optional>
@@ -23,12 +23,40 @@ class KeyframeGraph {
 public:
     using PointCloud = Registration::PointCloud;
 
+    // 角度单位均为 rad，距离单位均为 m
+    struct Config {
+        Registration::Config registration;
+        ScanContext::Config descriptor{};
+        double keyframe_distance{1.0};
+        double keyframe_angle{0.5};
+        float keyframe_voxel{0.2f};
+        std::size_t min_index_gap{10};
+        double search_radius{5.0};
+        double relocalization_radius{8.0};
+        float max_descriptor_distance{0.4f};
+        std::size_t verify_candidates{5};
+        int registration_iterations{30};
+        double max_fitness{0.05};
+        double min_inlier_ratio{0.5};
+        int optimization_iterations{20};
+        double dcs_threshold{16.81};
+        double translation_drift_per_meter{0.02};
+        double rotation_drift_per_meter{};
+        double rotation_drift_per_radian{};
+        double min_translation_sigma{0.02};
+        double min_rotation_sigma{};
+        double loop_rotation_sigma{};
+        double loop_translation_sigma{0.05};
+        double bridge_rotation_sigma{};
+        double bridge_translation_sigma{1.0};
+    };
+
     struct Update {
         Eigen::Isometry3f world_from_odom;
         std::optional<std::size_t> loop; // 与新关键帧形成回环的历史关键帧
     };
 
-    auto initialize(rclcpp::Node& node) -> void;
+    auto initialize(const Config& config) -> void;
 
     auto size() const -> std::size_t { return keyframes.size(); }
 

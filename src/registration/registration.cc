@@ -1,7 +1,5 @@
 #include "registration/registration.hh"
-#include "util/parameter.hh"
 
-#include <format>
 #include <limits>
 
 #include <pcl/filters/statistical_outlier_removal.h>
@@ -22,6 +20,7 @@ struct Registration::Impl {
     std::unique_ptr<Icp> icp;
     std::unique_ptr<Gicp> gicp;
     int threads{};
+    double distance_threshold{};
 
     std::shared_ptr<PointCloud> target = std::make_shared<PointCloud>();
     std::shared_ptr<PointCloud> source = std::make_shared<PointCloud>();
@@ -55,7 +54,12 @@ struct Registration::Impl {
         gicp->setMaximumIterations(iterations);
         auto aligned = PointCloud{};
         gicp->align(aligned, guess.matrix());
-        return make_result(gicp->getRegistrationResult(), gicp->getFitnessScore());
+        // 只统计对应距离内的点，与 ICP 的内点均方距离同语义；默认的 getFitnessScore() 把所有点算进去
+        const auto result = gicp->getRegistrationResult();
+        const auto fitness = result.num_inliers > 0
+                               ? gicp->getFitnessScore(distance_threshold)
+                               : std::numeric_limits<double>::max();
+        return make_result(result, fitness);
     }
 
     auto make_result(const small_gicp::RegistrationResult& result, double fitness) const
@@ -76,33 +80,28 @@ Registration::Registration()
 
 Registration::~Registration() = default;
 
-auto Registration::initialize(rclcpp::Node& node, const std::string& prefix) -> void {
-    auto p = util::quick_paramtetr_reader{node};
-    auto key = [&](std::string_view name) { return std::format("{}.{}", prefix, name); };
+auto Registration::initialize(const Config& config) -> void {
+    pimpl->distance_threshold = config.distance_threshold;
+    pimpl->threads = config.threads;
 
-    const auto type = p(key("type"), std::string{});
-    const auto distance_threshold = p(key("distance_threshold"), double{});
-    pimpl->threads = p(key("threads"), int{});
-
-    if (type == "ICP") {
+    if (config.type == "ICP") {
         // point-to-point ICP：不利用平面结构，平行墙/地面对其无退化
         pimpl->icp = std::make_unique<Icp>();
         pimpl->icp->reduction.num_threads = pimpl->threads;
-        pimpl->icp->rejector.max_dist_sq = distance_threshold * distance_threshold;
+        pimpl->icp->rejector.max_dist_sq = config.distance_threshold * config.distance_threshold;
+        pimpl->gicp.reset();
     } else {
         pimpl->gicp = std::make_unique<Gicp>();
-        pimpl->gicp->setRegistrationType(type);
+        pimpl->gicp->setRegistrationType(config.type);
         pimpl->gicp->setNumThreads(pimpl->threads);
         pimpl->gicp->setCorrespondenceRandomness(20);
-        pimpl->gicp->setMaxCorrespondenceDistance(distance_threshold);
+        pimpl->gicp->setMaxCorrespondenceDistance(config.distance_threshold);
+        pimpl->icp.reset();
     }
 
-    pimpl->voxel_grid_filter.setLeafSize(
-        p(key("voxel_grid.lx"), float{}), p(key("voxel_grid.ly"), float{}),
-        p(key("voxel_grid.lz"), float{}));
-    pimpl->outlier_removal_filter.setMeanK(p(key("outlier_removal.mean_k"), int{}));
-    pimpl->outlier_removal_filter.setStddevMulThresh(
-        p(key("outlier_removal.stddev_mul_thresh"), double{}));
+    pimpl->voxel_grid_filter.setLeafSize(config.voxel_lx, config.voxel_ly, config.voxel_lz);
+    pimpl->outlier_removal_filter.setMeanK(config.outlier_mean_k);
+    pimpl->outlier_removal_filter.setStddevMulThresh(config.outlier_stddev_mul_thresh);
 }
 
 auto Registration::register_map(const PointCloud& map) -> void {

@@ -5,7 +5,6 @@
 #include "registration/scan_context.hh"
 
 #include <Eigen/Geometry>
-#include <rclcpp/node.hpp>
 
 #include <expected>
 #include <string>
@@ -19,7 +18,14 @@ class GlobalRelocalizer {
 public:
     using PointCloud = Registration::PointCloud;
 
-    auto initialize(rclcpp::Node& node, const PriorMap& map) -> void;
+    struct Config {
+        ScanContext::Config descriptor{};
+        float grid_resolution{1.0f};
+        float hint_radius{8.0f};
+        std::size_t candidates{10};
+    };
+
+    auto initialize(const Config& config, const PriorMap& map) -> void;
 
     auto size() const -> std::size_t { return entries.size(); }
 

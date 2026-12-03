@@ -71,8 +71,8 @@ if(OpenMP_FOUND)
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${OpenMP_C_FLAGS}")
 endif()
 
-add_executable(rmcs_localization
-    src/main.cc
+# 纯 C++ 算法核心库（不依赖 rclcpp / ROS 2 消息，便于单元测试）
+add_library(rmcs_localization_core STATIC
     src/localization/global_relocalizer.cc
     src/localization/relocalizer.cc
     src/localization/tracker.cc
@@ -81,9 +81,25 @@ add_executable(rmcs_localization
     src/registration/scan_context.cc
 )
 
-target_include_directories(rmcs_localization PRIVATE
+target_include_directories(rmcs_localization_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${PCL_INCLUDE_DIRS}
+)
+
+target_link_libraries(rmcs_localization_core PUBLIC
+    Eigen3::Eigen
+    small_gicp
+    ${PCL_LIBRARIES}
+)
+
+if(OpenMP_FOUND)
+    target_link_libraries(rmcs_localization_core PUBLIC OpenMP::OpenMP_CXX)
+endif()
+
+# ROS 2 节点可执行文件（仅此层依赖 rclcpp 与 ROS 消息）
+add_executable(rmcs_localization
+    src/main.cc
+    src/app/config.cc
 )
 
 ament_target_dependencies(rmcs_localization
@@ -101,14 +117,8 @@ ament_target_dependencies(rmcs_localization
 )
 
 target_link_libraries(rmcs_localization
-    Eigen3::Eigen
-    small_gicp
-    ${PCL_LIBRARIES}
+    rmcs_localization_core
 )
-
-if(OpenMP_FOUND)
-    target_link_libraries(rmcs_localization OpenMP::OpenMP_CXX)
-endif()
 
 install(TARGETS rmcs_localization
     DESTINATION lib/${PROJECT_NAME}
