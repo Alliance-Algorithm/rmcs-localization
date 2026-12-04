@@ -12,10 +12,7 @@ public:
         float max_rotation_rate{0.1f};    // rad/s
     };
 
-    auto initialize(const Config& config) -> void {
-        max_translation_rate = config.max_translation_rate;
-        max_rotation_rate = config.max_rotation_rate;
-    }
+    auto initialize(const Config& config) -> void { config_ = config; }
 
     // 直接跳到目标：重定位后旧的 world -> odom 已不可信，无需平滑过渡
     auto reset(const Eigen::Isometry3f& transform) -> void {
@@ -29,12 +26,12 @@ public:
         const auto translation = Eigen::Vector3f{current.translation()};
         const auto translation_error = Eigen::Vector3f{target.translation() - translation};
         const auto translation_ratio =
-            limit_ratio(translation_error.norm(), max_translation_rate * dt);
+            limit_ratio(translation_error.norm(), config_.max_translation_rate * dt);
 
         const auto rotation = Eigen::Quaternionf{current.rotation()};
         const auto target_rotation = Eigen::Quaternionf{target.rotation()};
         const auto rotation_ratio =
-            limit_ratio(rotation.angularDistance(target_rotation), max_rotation_rate * dt);
+            limit_ratio(rotation.angularDistance(target_rotation), config_.max_rotation_rate * dt);
 
         current = Eigen::Translation3f{translation + translation_error * translation_ratio}
                 * rotation.slerp(rotation_ratio, target_rotation);
@@ -46,8 +43,7 @@ private:
         return error > max_step ? max_step / error : 1.0f;
     }
 
-    float max_translation_rate{};
-    float max_rotation_rate{};
+    Config config_{};
     Eigen::Isometry3f current{Eigen::Isometry3f::Identity()};
     Eigen::Isometry3f target{Eigen::Isometry3f::Identity()};
 };

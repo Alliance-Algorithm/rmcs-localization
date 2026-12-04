@@ -28,11 +28,8 @@ public:
     };
 
     auto initialize(const Config& config) -> void {
-        max_speed = config.max_speed;
-        max_vertical_speed = config.max_vertical_speed;
-        min_dt = config.min_dt;
-        min_violations = std::max(1, config.min_violations);
-        stream_timeout = config.stream_timeout;
+        config_ = config;
+        config_.min_violations = std::max(1, config_.min_violations);
     }
 
     auto push(
@@ -44,15 +41,16 @@ public:
             return;
         }
         const auto dt = stamp - latest->stamp;
-        if (dt <= 0.0 || dt < min_dt) {
+        if (dt <= 0.0 || dt < config_.min_dt) {
             return;
         }
 
         if (!divergence) {
             const auto velocity = Eigen::Vector3d{(position - latest->position) / dt};
             const auto speed = velocity.head<2>().norm();
-            if (speed > max_speed || std::abs(velocity.z()) > max_vertical_speed) {
-                if (++violations >= min_violations) {
+            if (speed > config_.max_speed
+                || std::abs(velocity.z()) > config_.max_vertical_speed) {
+                if (++violations >= config_.min_violations) {
                     divergence = std::format(
                         "odometry velocity ({:.2f}, {:.2f}, {:.2f}) m/s exceeds limit ({} times)",
                         velocity.x(), velocity.y(), velocity.z(), violations);
@@ -66,11 +64,12 @@ public:
 
     // 检查是否发生里程计断流超时（仅在已收到过至少一帧后生效）
     auto check_timeout(Clock::time_point now = Clock::now()) -> const std::optional<std::string>& {
-        if (!divergence && stream_timeout > 0.0 && last_receive_time) {
+        if (!divergence && config_.stream_timeout > 0.0 && last_receive_time) {
             const auto elapsed = std::chrono::duration<double>{now - *last_receive_time}.count();
-            if (elapsed > stream_timeout) {
+            if (elapsed > config_.stream_timeout) {
                 divergence = std::format(
-                    "odometry stream timed out ({:.2f} s > {:.2f} s)", elapsed, stream_timeout);
+                    "odometry stream timed out ({:.2f} s > {:.2f} s)", elapsed,
+                    config_.stream_timeout);
             }
         }
         return divergence;
@@ -92,11 +91,7 @@ private:
         Eigen::Vector3d position;
     };
 
-    double max_speed{};
-    double max_vertical_speed{};
-    double min_dt{};
-    int min_violations{1};
-    double stream_timeout{1.0};
+    Config config_{};
     int violations{};
     std::optional<Sample> latest;
     std::optional<Clock::time_point> last_receive_time;

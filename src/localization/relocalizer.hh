@@ -51,20 +51,11 @@ private:
     auto accept(const Registration::Result& result) const
         -> std::expected<Registration::Result, std::string>;
 
+    Config config_{};
     Registration registration;
     std::shared_ptr<PointCloud> latest_local_map = std::make_shared<PointCloud>();
     const PriorMap* cached_map = nullptr;
     std::optional<Eigen::Vector3f> cached_center;
-
-    double map_radius{};
-    int scan_angle{};
-    int coarse_iterations{};
-    int precise_iterations{};
-    double score_threshold{};
-    double accept_score_threshold{};
-    double min_inlier_ratio{};
-    double max_condition_number{100.0};
-    bool require_full_rank{true};
 };
 
 } // namespace rmcs

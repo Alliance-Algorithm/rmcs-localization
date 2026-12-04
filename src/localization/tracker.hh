@@ -38,13 +38,8 @@ public:
         -> std::expected<Observation, Rejection>;
 
 private:
+    Config config_{};
     Registration registration;
-
-    int iterations{};
-    std::size_t min_points{};
-    double min_inlier_ratio{};
-    double max_fitness{};
-    double effective_points{};
 };
 
 } // namespace rmcs

@@ -51,9 +51,7 @@ private:
     auto search(const ScanContext::Descriptor& query, const Eigen::Vector3f& hint) const
         -> std::vector<Candidate>;
 
-    ScanContext::Config descriptor_config{};
-    float hint_radius{};
-    std::size_t candidates{};
+    Config config_{};
     std::vector<Entry> entries;
 };
 

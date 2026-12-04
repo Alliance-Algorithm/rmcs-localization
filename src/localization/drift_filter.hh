@@ -36,15 +36,10 @@ public:
     };
 
     auto initialize(const Config& config) -> void {
-        initial_rotation_sigma = config.initial_rotation_sigma;
-        initial_translation_sigma = config.initial_translation_sigma;
-        translation_drift_per_meter = config.translation_drift_per_meter;
-        rotation_drift_per_meter = config.rotation_drift_per_meter;
-        rotation_drift_per_radian = config.rotation_drift_per_radian;
-        max_observation_sigma = config.max_observation_sigma;
-        max_rotation_sigma =
-            config.max_rotation_sigma > 0.0 ? config.max_rotation_sigma : config.max_observation_sigma;
-        chi2_thresholds = config.chi2_thresholds;
+        config_ = config;
+        if (config_.max_rotation_sigma <= 0.0) {
+            config_.max_rotation_sigma = config_.max_observation_sigma;
+        }
     }
 
     // 以重定位结果重新初始化：旧估计建立在已失效的 world -> odom 上，不再保留
@@ -53,8 +48,8 @@ public:
         estimate = to_double(world_from_odom);
         latest_odom_from_base = to_double(odom_from_base);
 
-        const auto r = initial_rotation_sigma * initial_rotation_sigma;
-        const auto t = initial_translation_sigma * initial_translation_sigma;
+        const auto r = config_.initial_rotation_sigma * config_.initial_rotation_sigma;
+        const auto t = config_.initial_translation_sigma * config_.initial_translation_sigma;
         covariance = Matrix6{(Vector6{} << r, r, r, t, t, t).finished().asDiagonal()};
     }
 
@@ -68,9 +63,10 @@ public:
         const auto distance = motion.translation().norm();
         const auto angle = Eigen::AngleAxisd{motion.rotation()}.angle();
 
-        const auto r = rotation_drift_per_meter * rotation_drift_per_meter * distance
-                     + rotation_drift_per_radian * rotation_drift_per_radian * angle;
-        const auto t = translation_drift_per_meter * translation_drift_per_meter * distance;
+        const auto r = config_.rotation_drift_per_meter * config_.rotation_drift_per_meter * distance
+                     + config_.rotation_drift_per_radian * config_.rotation_drift_per_radian * angle;
+        const auto t =
+            config_.translation_drift_per_meter * config_.translation_drift_per_meter * distance;
         const auto noise = Matrix6{(Vector6{} << r, r, r, t, t, t).finished().asDiagonal()};
 
         // world_from_odom * Exp(d) * odom_from_base = world_from_base * Exp(Ad(base_from_odom) * d)
@@ -87,9 +83,10 @@ public:
 
         // 用允许标准差 S = diag(σ_r, σ_r, σ_r, σ_t, σ_t, σ_t) 将信息矩阵无量纲化：
         // 在无量纲空间中，特征值 >= 1.0 严格等价于该方向观测标准差不超过阈值，避免 rad 与 m 量纲混用
-        const Vector6 scale_vec = (Vector6{} << max_rotation_sigma, max_rotation_sigma,
-                                   max_rotation_sigma, max_observation_sigma, max_observation_sigma,
-                                   max_observation_sigma)
+        const Vector6 scale_vec = (Vector6{} << config_.max_rotation_sigma,
+                                   config_.max_rotation_sigma, config_.max_rotation_sigma,
+                                   config_.max_observation_sigma, config_.max_observation_sigma,
+                                   config_.max_observation_sigma)
                                       .finished();
         const Vector6 inv_scale_vec = scale_vec.cwiseInverse();
         const Matrix6 sym_info = 0.5 * (information + information.transpose());
@@ -125,8 +122,9 @@ public:
 
         const auto distance = innovation.dot(innovation_covariance.solve(innovation));
         const auto dof_index = static_cast<std::size_t>(observable - 1);
-        const auto threshold =
-            dof_index < chi2_thresholds.size() ? chi2_thresholds[dof_index] : chi2_thresholds.back();
+        const auto threshold = dof_index < config_.chi2_thresholds.size()
+                                 ? config_.chi2_thresholds[dof_index]
+                                 : config_.chi2_thresholds.back();
         if (distance > threshold) {
             return std::unexpected{Rejection{
                 Rejection::Kind::CONFLICT,
@@ -152,15 +150,7 @@ private:
         return Eigen::Isometry3d{transform.matrix().cast<double>()};
     }
 
-    double initial_rotation_sigma{};
-    double initial_translation_sigma{};
-    double translation_drift_per_meter{};
-    double rotation_drift_per_meter{};
-    double rotation_drift_per_radian{};
-    double max_observation_sigma{};
-    double max_rotation_sigma{};
-    std::vector<double> chi2_thresholds; // 下标 k 对应 k + 1 个可观自由度
-
+    Config config_{};
     Eigen::Isometry3d estimate{Eigen::Isometry3d::Identity()};
     Eigen::Isometry3d latest_odom_from_base{Eigen::Isometry3d::Identity()};
     Matrix6 covariance{Matrix6::Identity()};

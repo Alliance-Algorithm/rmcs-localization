@@ -32,34 +32,13 @@ auto diagonal_covariance(double rotation_sigma, double translation_sigma) -> lie
 } // namespace
 
 auto KeyframeGraph::initialize(const Config& config) -> void {
-    registration.initialize(config.registration);
-    descriptor_config = config.descriptor;
-
-    keyframe_distance = config.keyframe_distance;
-    keyframe_angle = config.keyframe_angle;
-    keyframe_voxel = config.keyframe_voxel;
-    min_index_gap = config.min_index_gap;
-    search_radius = config.search_radius;
-    relocalization_radius = config.relocalization_radius;
-    max_descriptor_distance = config.max_descriptor_distance;
-    verify_candidates = config.verify_candidates;
-    registration_iterations = config.registration_iterations;
-    max_fitness = config.max_fitness;
-    min_inlier_ratio = config.min_inlier_ratio;
-    optimization_iterations = config.optimization_iterations;
-    dcs_threshold = config.dcs_threshold;
-
-    translation_drift_per_meter = config.translation_drift_per_meter;
-    rotation_drift_per_meter = config.rotation_drift_per_meter;
-    rotation_drift_per_radian = config.rotation_drift_per_radian;
-    min_translation_sigma = config.min_translation_sigma;
-    min_rotation_sigma = config.min_rotation_sigma;
-
+    config_ = config;
+    registration.initialize(config_.registration);
     loop_covariance =
-        diagonal_covariance(config.loop_rotation_sigma, config.loop_translation_sigma);
+        diagonal_covariance(config_.loop_rotation_sigma, config_.loop_translation_sigma);
     bridge_covariance =
-        diagonal_covariance(config.bridge_rotation_sigma, config.bridge_translation_sigma);
-    consistency_checker.reconfigure(config.loop_consistency);
+        diagonal_covariance(config_.bridge_rotation_sigma, config_.bridge_translation_sigma);
+    consistency_checker.reconfigure(config_.loop_consistency);
 }
 
 auto KeyframeGraph::reset(const Eigen::Isometry3f& world_from_odom) -> void {
@@ -75,8 +54,8 @@ auto KeyframeGraph::needs_keyframe(const Eigen::Isometry3f& odom_from_base) cons
     }
     const auto motion = Eigen::Isometry3d{
         keyframes.back().odom_from_level.inverse() * lie::level(to_double(odom_from_base))};
-    return motion.translation().norm() >= keyframe_distance
-        || Eigen::AngleAxisd{motion.linear()}.angle() >= keyframe_angle;
+    return motion.translation().norm() >= config_.keyframe_distance
+        || Eigen::AngleAxisd{motion.linear()}.angle() >= config_.keyframe_angle;
 }
 
 auto KeyframeGraph::add_keyframe(const PointCloud& scan, const Eigen::Isometry3f& odom_from_base)
@@ -93,9 +72,9 @@ auto KeyframeGraph::add_keyframe(const PointCloud& scan, const Eigen::Isometry3f
     current.world_from_level = previous.world_from_level * motion;
 
     const auto index = keyframes.size();
-    const auto end = index > min_index_gap ? index - min_index_gap : 0;
+    const auto end = index > config_.min_index_gap ? index - config_.min_index_gap : 0;
     const auto loop = find_loop(
-        current, end, current.world_from_level.translation(), search_radius,
+        current, end, current.world_from_level.translation(), config_.search_radius,
         current.world_from_level);
 
     current.covariance = odometry_covariance(motion);
@@ -126,10 +105,11 @@ auto KeyframeGraph::relocalize(
     -> std::expected<Update, std::string> {
     auto current = make_keyframe(scan, odom_from_base);
     const auto loop = find_loop(
-        current, keyframes.size(), hint.cast<double>(), relocalization_radius, std::nullopt);
+        current, keyframes.size(), hint.cast<double>(), config_.relocalization_radius, std::nullopt);
     if (!loop) {
         return std::unexpected{std::format(
-            "no keyframe within {:.1f} m of hint passed verification", relocalization_radius)};
+            "no keyframe within {:.1f} m of hint passed verification",
+            config_.relocalization_radius)};
     }
 
     const auto index = keyframes.size();
@@ -168,7 +148,7 @@ auto KeyframeGraph::make_keyframe(
 
     auto cropped = std::make_shared<PointCloud>();
     for (const auto& point : leveled) {
-        if (std::hypot(point.x, point.y) < descriptor_config.max_radius) {
+        if (std::hypot(point.x, point.y) < config_.descriptor.max_radius) {
             cropped->push_back(point);
         }
     }
@@ -176,15 +156,15 @@ auto KeyframeGraph::make_keyframe(
     auto cloud = std::make_shared<PointCloud>();
     auto voxel_grid = pcl::VoxelGrid<pcl::PointXYZ>{};
     voxel_grid.setInputCloud(cropped);
-    voxel_grid.setLeafSize(keyframe_voxel, keyframe_voxel, keyframe_voxel);
+    voxel_grid.setLeafSize(config_.keyframe_voxel, config_.keyframe_voxel, config_.keyframe_voxel);
     voxel_grid.filter(*cloud);
 
-    const auto ground = Eigen::Vector3f{0.0f, 0.0f, -descriptor_config.base_height};
+    const auto ground = Eigen::Vector3f{0.0f, 0.0f, -config_.descriptor.base_height};
     return {
         .world_from_level = Eigen::Isometry3d::Identity(),
         .odom_from_level = odom_from_level,
         .cloud = cloud,
-        .descriptor = ScanContext::make(*cloud, ground, descriptor_config),
+        .descriptor = ScanContext::make(*cloud, ground, config_.descriptor),
         .covariance = lie::Matrix6::Zero(),
     };
 }
@@ -205,12 +185,12 @@ auto KeyframeGraph::find_loop(
             continue;
         }
         const auto [distance, shift] = ScanContext::compare(current.descriptor, keyframe.descriptor);
-        if (distance <= max_descriptor_distance) {
+        if (distance <= config_.max_descriptor_distance) {
             candidates.push_back({index, distance, shift});
         }
     }
 
-    const auto count = std::min(verify_candidates, candidates.size());
+    const auto count = std::min(config_.verify_candidates, candidates.size());
     std::ranges::partial_sort(
         candidates, candidates.begin() + static_cast<std::ptrdiff_t>(count), {},
         &Candidate::distance);
@@ -218,7 +198,7 @@ auto KeyframeGraph::find_loop(
 
     // 两个 level 系的原点都在 base_link 高度，没有位姿估计时仅以描述子的 yaw 作初值
     const auto sector_angle =
-        2.0 * std::numbers::pi / static_cast<double>(descriptor_config.sectors);
+        2.0 * std::numbers::pi / static_cast<double>(config_.descriptor.sectors);
     registration.register_scan(*current.cloud);
 
     auto best = std::optional<Loop>{};
@@ -231,13 +211,13 @@ auto KeyframeGraph::find_loop(
                                    candidate.shift * sector_angle, Eigen::Vector3d::UnitZ()}};
 
         registration.register_map(*keyframe.cloud);
-        const auto result = registration.match(to_float(guess), registration_iterations);
+        const auto result = registration.match(to_float(guess), config_.registration_iterations);
         if (result.points == 0) {
             continue;
         }
         const auto inlier_ratio =
             static_cast<double>(result.inliers) / static_cast<double>(result.points);
-        if (result.fitness > max_fitness || inlier_ratio < min_inlier_ratio
+        if (result.fitness > config_.max_fitness || inlier_ratio < config_.min_inlier_ratio
             || result.fitness >= best_fitness) {
             continue;
         }
@@ -281,12 +261,12 @@ auto KeyframeGraph::odometry_covariance(const Eigen::Isometry3d& motion) const -
     const auto angle = Eigen::AngleAxisd{motion.linear()}.angle();
 
     const auto rotation_variance = std::max(
-        min_rotation_sigma * min_rotation_sigma,
-        rotation_drift_per_meter * rotation_drift_per_meter * distance
-            + rotation_drift_per_radian * rotation_drift_per_radian * angle);
+        config_.min_rotation_sigma * config_.min_rotation_sigma,
+        config_.rotation_drift_per_meter * config_.rotation_drift_per_meter * distance
+            + config_.rotation_drift_per_radian * config_.rotation_drift_per_radian * angle);
     const auto translation_variance = std::max(
-        min_translation_sigma * min_translation_sigma,
-        translation_drift_per_meter * translation_drift_per_meter * distance);
+        config_.min_translation_sigma * config_.min_translation_sigma,
+        config_.translation_drift_per_meter * config_.translation_drift_per_meter * distance);
     return diagonal_covariance(std::sqrt(rotation_variance), std::sqrt(translation_variance));
 }
 
@@ -295,7 +275,7 @@ auto KeyframeGraph::odometry_covariance(const Eigen::Isometry3d& motion) const -
 // 回环边使用 DCS：s = min(1, 2Φ / (Φ + χ²))，χ² 按检验信息矩阵计算，信息矩阵按 s² 缩放
 auto KeyframeGraph::optimize() -> void {
     const auto variables = keyframes.size() - 1;
-    for (auto iteration = 0; iteration < optimization_iterations; ++iteration) {
+    for (auto iteration = 0; iteration < config_.optimization_iterations; ++iteration) {
         auto triplets = std::vector<Eigen::Triplet<double>>{};
         auto gradient = Eigen::VectorXd{Eigen::VectorXd::Zero(6 * static_cast<Eigen::Index>(variables))};
 
@@ -328,7 +308,8 @@ auto KeyframeGraph::optimize() -> void {
             auto information = edge.information;
             if (edge.gate) {
                 const auto chi2 = error.dot(*edge.gate * error);
-                const auto scale = std::min(1.0, 2.0 * dcs_threshold / (dcs_threshold + chi2));
+                const auto scale =
+                    std::min(1.0, 2.0 * config_.dcs_threshold / (config_.dcs_threshold + chi2));
                 information *= scale * scale;
             }
 

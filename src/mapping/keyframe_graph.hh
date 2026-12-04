@@ -124,29 +124,10 @@ private:
     auto optimize() -> void;
     auto latest_world_from_odom() const -> Eigen::Isometry3f;
 
+    Config config_{};
     Registration registration;
-    ScanContext::Config descriptor_config{};
     LoopConsistencyChecker consistency_checker;
 
-    double keyframe_distance{};
-    double keyframe_angle{};
-    float keyframe_voxel{};
-    std::size_t min_index_gap{};
-    double search_radius{};
-    double relocalization_radius{};
-    float max_descriptor_distance{};
-    std::size_t verify_candidates{};
-    int registration_iterations{};
-    double max_fitness{};
-    double min_inlier_ratio{};
-    int optimization_iterations{};
-    double dcs_threshold{};
-
-    double translation_drift_per_meter{};
-    double rotation_drift_per_meter{};
-    double rotation_drift_per_radian{};
-    double min_translation_sigma{};
-    double min_rotation_sigma{};
     lie::Matrix6 loop_covariance{lie::Matrix6::Identity()};
     lie::Matrix6 bridge_covariance{lie::Matrix6::Identity()};
 

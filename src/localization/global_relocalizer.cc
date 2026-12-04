@@ -26,10 +26,8 @@ struct Cell {
 } // namespace
 
 auto GlobalRelocalizer::initialize(const Config& config, const PriorMap& map) -> void {
-    descriptor_config = config.descriptor;
-    hint_radius = config.hint_radius;
-    candidates = config.candidates;
-    const auto resolution = config.grid_resolution;
+    config_ = config;
+    const auto resolution = config_.grid_resolution;
 
     auto cloud = PointCloud{};
     auto voxel_grid = pcl::VoxelGrid<pcl::PointXYZ>{};
@@ -67,7 +65,7 @@ auto GlobalRelocalizer::initialize(const Config& config, const PriorMap& map) ->
         const auto origin = Eigen::Vector3f{
             (static_cast<float>(index.first) + 0.5f) * resolution,
             (static_cast<float>(index.second) + 0.5f) * resolution, cell.ground};
-        entries.push_back({origin, ScanContext::make(cloud, origin, descriptor_config)});
+        entries.push_back({origin, ScanContext::make(cloud, origin, config_.descriptor)});
     }
 }
 
@@ -75,18 +73,18 @@ auto GlobalRelocalizer::search(
     const ScanContext::Descriptor& query, const Eigen::Vector3f& hint) const
     -> std::vector<Candidate> {
     const auto sector_angle =
-        2.0f * std::numbers::pi_v<float> / static_cast<float>(descriptor_config.sectors);
+        2.0f * std::numbers::pi_v<float> / static_cast<float>(config_.descriptor.sectors);
 
     auto result = std::vector<Candidate>{};
     for (const auto& entry : entries) {
-        if ((entry.origin.head<2>() - hint.head<2>()).norm() > hint_radius) {
+        if ((entry.origin.head<2>() - hint.head<2>()).norm() > config_.hint_radius) {
             continue;
         }
         const auto [distance, shift] = ScanContext::compare(query, entry.descriptor);
         result.push_back({&entry, distance, static_cast<float>(shift) * sector_angle});
     }
 
-    const auto count = std::min(candidates, result.size());
+    const auto count = std::min(config_.candidates, result.size());
     std::ranges::partial_sort(
         result, result.begin() + static_cast<std::ptrdiff_t>(count), {}, &Candidate::distance);
     result.resize(count);
@@ -98,11 +96,12 @@ auto GlobalRelocalizer::relocalize(
     const Eigen::Vector3f& odom_position, const Eigen::Vector3f& hint)
     -> std::expected<Registration::Result, std::string> {
     const auto odom_ground =
-        Eigen::Vector3f{odom_position - descriptor_config.base_height * Eigen::Vector3f::UnitZ()};
-    const auto query = ScanContext::make(scan, odom_ground, descriptor_config);
+        Eigen::Vector3f{odom_position - config_.descriptor.base_height * Eigen::Vector3f::UnitZ()};
+    const auto query = ScanContext::make(scan, odom_ground, config_.descriptor);
     const auto found = search(query, hint);
     if (found.empty()) {
-        return std::unexpected{std::format("no descriptor within {:.1f} m of hint", hint_radius)};
+        return std::unexpected{
+            std::format("no descriptor within {:.1f} m of hint", config_.hint_radius)};
     }
 
     // 候选的 world 系原点与 odom 系的 odom_ground 重合，两系之间只差一个绕 z 的 yaw
