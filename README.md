@@ -27,7 +27,7 @@ zsh -lc "build-rmcs --packages-select rmcs_localization"
 ros2 launch rmcs_localization launch.py
 ```
 
-节点启动后即按 `output.period` 发布 `world -> odom`（重定位前为单位变换），因此 launch 中不再需要 `world -> odom` 的静态 TF。
+节点启动后进入 `WAITING` 状态，**首次定位成功前不发布 `world -> odom` TF**，避免下游导航误以为定位已就绪；进入异常恢复或重置态时自动冻结 TF 输出。
 
 ### 4. 触发重定位
 
@@ -63,14 +63,17 @@ echo blue > /tmp/rmcs-localization/relocalize/trigger
 
 ```
 src/
-├── main.cc          节点：接线与状态机调度
-├── common/          与具体算法无关的公共类型
-├── odometry/        前端（Point-LIO）输入：点云窗口、发散检测
-├── registration/    点云配准与描述子
-├── localization/    先验地图模式：重定位、跟踪、漂移滤波
-├── mapping/         无图模式：关键帧位姿图与回环
-├── output/          world -> odom 输出
+├── main.cc          节点：接线、状态机调度与唯一状态提交边界
+├── app/             ROS 2 参数加载（将 rclcpp::Node 与算法核心隔离）
+├── common/          零 ROS 依赖公共类型与 SE(3) 李群工具
+├── odometry/        前端（Point-LIO）输入：点云窗口、发散与断流检测
+├── registration/    点云配准、Hessian 谱分析、分级验收与 Scan Context
+├── localization/    先验地图模式：重定位、跟踪、漂移滤波、5 态健康机
+├── mapping/         无图模式：关键帧位姿图、回环与一致性校验
+├── fusion/          可选多源融合插件（UWB 位置观测）
+├── output/          world -> odom 限速平滑输出
 └── util/            ROS 参数、日志、FIFO 服务等工具
+test/                基于 rmcs_localization_core 静态库的 GTest 单元测试
 ```
 
 | 文件 | 职责 |
