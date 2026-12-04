@@ -29,7 +29,9 @@ public:
 
     // 返回 {距离, 扇区偏移}：距离为 1 - 列余弦相似度均值，越小越相似
     // 偏移 s 表示 query 的第 j 列对应 candidate 的第 j + s 列，即 candidate 坐标系相对 query 转过 s 个扇区
-    static auto compare(const Descriptor& query, const Descriptor& candidate)
+    // min_valid_columns 防止极少非零列恰好相似导致误匹配
+    static auto compare(
+        const Descriptor& query, const Descriptor& candidate, int min_valid_columns = 6)
         -> std::pair<float, int>;
 };
 

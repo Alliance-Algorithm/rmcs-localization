@@ -12,3 +12,6 @@ target_link_libraries(test_divergence_monitor rmcs_localization_core)
 
 ament_add_gtest(test_registration test_registration.cc)
 target_link_libraries(test_registration rmcs_localization_core)
+
+ament_add_gtest(test_conditioning test_conditioning.cc)
+target_link_libraries(test_conditioning rmcs_localization_core)

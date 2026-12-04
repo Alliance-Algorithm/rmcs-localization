@@ -63,4 +63,15 @@ TEST(ScanContextTest, RecoversYawRotationShift) {
     EXPECT_EQ(shift, expected_shift);
 }
 
+TEST(ScanContextTest, RejectsSparseOverlapBelowMinValidColumns) {
+    const auto config = make_config();
+    ScanContext::Descriptor sparse = ScanContext::Descriptor::Zero(config.rings, config.sectors);
+    sparse(5, 0) = 1.5f;
+    sparse(6, 1) = 2.0f;
+
+    // 仅有 2 列非零，低于默认门限 6，应返回最大距离 1.0
+    const auto [distance, _] = ScanContext::compare(sparse, sparse);
+    EXPECT_FLOAT_EQ(distance, 1.0f);
+}
+
 } // namespace

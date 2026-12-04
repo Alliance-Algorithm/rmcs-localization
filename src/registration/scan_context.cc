@@ -31,13 +31,24 @@ auto ScanContext::make(const PointCloud& cloud, const Eigen::Vector3f& origin, c
     return descriptor;
 }
 
-auto ScanContext::compare(const Descriptor& query, const Descriptor& candidate)
+auto ScanContext::compare(
+    const Descriptor& query, const Descriptor& candidate, int min_valid_columns)
     -> std::pair<float, int> {
     const auto sectors = static_cast<int>(query.cols());
-    const auto query_norms = Eigen::VectorXf{query.colwise().norm()};
-    const auto candidate_norms = Eigen::VectorXf{candidate.colwise().norm()};
+    if (sectors == 0 || query.rows() != candidate.rows() || query.cols() != candidate.cols()) {
+        return {1.0f, 0};
+    }
 
-    auto best_distance = std::numeric_limits<float>::max();
+    const Eigen::VectorXf query_norms = query.colwise().norm();
+    const Eigen::VectorXf candidate_norms = candidate.colwise().norm();
+    const int query_nonzero = static_cast<int>((query_norms.array() > 0.0f).count());
+    const int candidate_nonzero = static_cast<int>((candidate_norms.array() > 0.0f).count());
+    const int required_valid = std::max(1, std::min(min_valid_columns, sectors));
+    if (query_nonzero < required_valid || candidate_nonzero < required_valid) {
+        return {1.0f, 0};
+    }
+
+    auto best_distance = 1.0f;
     auto best_shift = 0;
     for (auto shift = 0; shift < sectors; ++shift) {
         auto similarity = 0.0f;
@@ -52,7 +63,10 @@ auto ScanContext::compare(const Descriptor& query, const Descriptor& candidate)
             ++valid;
         }
 
-        const auto distance = valid > 0 ? 1.0f - similarity / static_cast<float>(valid) : 1.0f;
+        if (valid < required_valid) {
+            continue;
+        }
+        const auto distance = 1.0f - similarity / static_cast<float>(valid);
         if (distance < best_distance) {
             best_distance = distance;
             best_shift = shift;

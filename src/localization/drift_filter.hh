@@ -30,7 +30,8 @@ public:
         double translation_drift_per_meter{};
         double rotation_drift_per_meter{};
         double rotation_drift_per_radian{};
-        double max_observation_sigma{};
+        double max_observation_sigma{}; // 平移可观性阈值 (m)
+        double max_rotation_sigma{};    // 旋转可观性阈值 (rad)；<= 0 时回退到 max_observation_sigma
         std::vector<double> chi2_thresholds;
     };
 
@@ -41,6 +42,8 @@ public:
         rotation_drift_per_meter = config.rotation_drift_per_meter;
         rotation_drift_per_radian = config.rotation_drift_per_radian;
         max_observation_sigma = config.max_observation_sigma;
+        max_rotation_sigma =
+            config.max_rotation_sigma > 0.0 ? config.max_rotation_sigma : config.max_observation_sigma;
         chi2_thresholds = config.chi2_thresholds;
     }
 
@@ -78,26 +81,52 @@ public:
     // 成功时返回融合后的 world -> odom
     auto update(const Eigen::Isometry3f& measured_world_from_odom, const Matrix6& information)
         -> std::expected<Eigen::Isometry3f, Rejection> {
-        // 信息矩阵的特征方向中，标准差不超过 max_observation_sigma 的视为可观
-        // 长墙、走廊等场景只丢弃弱方向，横向与 yaw 上的强约束照常使用
-        const auto eigen = Eigen::SelfAdjointEigenSolver<Matrix6>{information};
-        const auto min_information = 1.0 / (max_observation_sigma * max_observation_sigma);
-        const auto observable = (eigen.eigenvalues().array() >= min_information).count();
+        if (!information.allFinite() || !measured_world_from_odom.matrix().allFinite()) {
+            return std::unexpected{Rejection{Rejection::Kind::WEAK, "non-finite observation"}};
+        }
+
+        // 用允许标准差 S = diag(σ_r, σ_r, σ_r, σ_t, σ_t, σ_t) 将信息矩阵无量纲化：
+        // 在无量纲空间中，特征值 >= 1.0 严格等价于该方向观测标准差不超过阈值，避免 rad 与 m 量纲混用
+        const Vector6 scale_vec = (Vector6{} << max_rotation_sigma, max_rotation_sigma,
+                                   max_rotation_sigma, max_observation_sigma, max_observation_sigma,
+                                   max_observation_sigma)
+                                      .finished();
+        const Vector6 inv_scale_vec = scale_vec.cwiseInverse();
+        const Matrix6 sym_info = 0.5 * (information + information.transpose());
+        const Matrix6 scaled_info =
+            scale_vec.asDiagonal() * sym_info * scale_vec.asDiagonal();
+
+        const Eigen::SelfAdjointEigenSolver<Matrix6> eigen{scaled_info};
+        if (eigen.info() != Eigen::Success || !eigen.eigenvalues().allFinite()) {
+            return std::unexpected{
+                Rejection{Rejection::Kind::WEAK, "information eigendecomposition failed"}};
+        }
+
+        const auto observable = (eigen.eigenvalues().array() >= 1.0).count();
         if (observable == 0) {
             return std::unexpected{
                 Rejection{Rejection::Kind::WEAK, "no observable direction"}};
         }
 
-        // 特征值升序排列，可观方向位于尾部；观测模型 z = V^T * d，噪声协方差 Λ^-1
-        const auto basis = Eigen::MatrixXd{eigen.eigenvectors().rightCols(observable)};
-        const auto noise = Eigen::VectorXd{eigen.eigenvalues().tail(observable).cwiseInverse()};
-        const auto innovation = Eigen::VectorXd{
-            basis.transpose() * lie::log(estimate.inverse() * to_double(measured_world_from_odom))};
-        const auto innovation_covariance = Eigen::LLT<Eigen::MatrixXd>{
-            basis.transpose() * covariance * basis + Eigen::MatrixXd{noise.asDiagonal()}};
+        // 特征值升序排列，可观方向位于尾部；原空间观测矩阵 H = V^T * S^-1，噪声协方差 R = Λ^-1
+        const Eigen::MatrixXd basis = eigen.eigenvectors().rightCols(observable);
+        const Eigen::MatrixXd H = basis.transpose() * inv_scale_vec.asDiagonal();
+        const Eigen::VectorXd noise = eigen.eigenvalues().tail(observable).cwiseInverse();
+        const Eigen::MatrixXd R = noise.asDiagonal();
+
+        const Eigen::VectorXd innovation =
+            H * lie::log(estimate.inverse() * to_double(measured_world_from_odom));
+        const Eigen::MatrixXd S_mat = H * covariance * H.transpose() + R;
+        const Eigen::LLT<Eigen::MatrixXd> innovation_covariance{0.5 * (S_mat + S_mat.transpose())};
+        if (innovation_covariance.info() != Eigen::Success) {
+            return std::unexpected{
+                Rejection{Rejection::Kind::WEAK, "innovation covariance not positive definite"}};
+        }
 
         const auto distance = innovation.dot(innovation_covariance.solve(innovation));
-        const auto threshold = chi2_thresholds[static_cast<std::size_t>(observable - 1)];
+        const auto dof_index = static_cast<std::size_t>(observable - 1);
+        const auto threshold =
+            dof_index < chi2_thresholds.size() ? chi2_thresholds[dof_index] : chi2_thresholds.back();
         if (distance > threshold) {
             return std::unexpected{Rejection{
                 Rejection::Kind::CONFLICT,
@@ -106,13 +135,17 @@ public:
                     observable)}};
         }
 
-        // K = P * V * S^-1
-        const auto gain = Eigen::MatrixXd{
-            innovation_covariance.solve(basis.transpose() * covariance).transpose()};
+        // K = P * H^T * S^-1，使用 Joseph 稳定形式更新并强制对称正定
+        const Eigen::MatrixXd gain =
+            innovation_covariance.solve(H * covariance).transpose();
         estimate = estimate * lie::exp(gain * innovation);
-        covariance = Matrix6{(Matrix6::Identity() - gain * basis.transpose()) * covariance};
+        const Matrix6 I_KH = Matrix6::Identity() - gain * H;
+        const Matrix6 updated_cov = I_KH * covariance * I_KH.transpose() + gain * R * gain.transpose();
+        covariance = 0.5 * (updated_cov + updated_cov.transpose());
         return Eigen::Isometry3f{estimate.matrix().cast<float>()};
     }
+
+    auto current_covariance() const -> const Matrix6& { return covariance; }
 
 private:
     static auto to_double(const Eigen::Isometry3f& transform) -> Eigen::Isometry3d {
@@ -125,6 +158,7 @@ private:
     double rotation_drift_per_meter{};
     double rotation_drift_per_radian{};
     double max_observation_sigma{};
+    double max_rotation_sigma{};
     std::vector<double> chi2_thresholds; // 下标 k 对应 k + 1 个可观自由度
 
     Eigen::Isometry3d estimate{Eigen::Isometry3d::Identity()};

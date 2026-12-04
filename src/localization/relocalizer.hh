@@ -6,6 +6,7 @@
 #include <Eigen/Geometry>
 
 #include <expected>
+#include <optional>
 #include <string>
 
 namespace rmcs {
@@ -25,6 +26,8 @@ public:
         double score_threshold{0.01};
         double accept_score_threshold{0.1};
         double min_inlier_ratio{0.5};
+        double max_condition_number{100.0};
+        bool require_full_rank{true};
     };
 
     auto initialize(const Config& config) -> void;
@@ -44,11 +47,14 @@ public:
     auto local_map() const -> const std::shared_ptr<PointCloud>& { return latest_local_map; }
 
 private:
+    auto ensure_local_map(const PriorMap& map, const Eigen::Vector3f& center) -> bool;
     auto accept(const Registration::Result& result) const
         -> std::expected<Registration::Result, std::string>;
 
     Registration registration;
     std::shared_ptr<PointCloud> latest_local_map = std::make_shared<PointCloud>();
+    const PriorMap* cached_map = nullptr;
+    std::optional<Eigen::Vector3f> cached_center;
 
     double map_radius{};
     int scan_angle{};
@@ -57,6 +63,8 @@ private:
     double score_threshold{};
     double accept_score_threshold{};
     double min_inlier_ratio{};
+    double max_condition_number{100.0};
+    bool require_full_rank{true};
 };
 
 } // namespace rmcs

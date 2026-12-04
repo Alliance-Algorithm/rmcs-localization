@@ -77,7 +77,9 @@ add_library(rmcs_localization_core STATIC
     src/localization/relocalizer.cc
     src/localization/tracker.cc
     src/mapping/keyframe_graph.cc
+    src/registration/pose_conditioning.cc
     src/registration/registration.cc
+    src/registration/registration_quality.cc
     src/registration/scan_context.cc
 )
 

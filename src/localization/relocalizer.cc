@@ -1,4 +1,5 @@
 #include "localization/relocalizer.hh"
+#include "registration/registration_quality.hh"
 
 #include <format>
 #include <limits>
@@ -18,6 +19,8 @@ auto inlier_ratio(const Registration::Result& result) -> double {
 
 auto Relocalizer::initialize(const Config& config) -> void {
     registration.initialize(config.registration);
+    cached_map = nullptr;
+    cached_center.reset();
 
     map_radius = config.map_radius;
     scan_angle = config.scan_angle;
@@ -26,6 +29,29 @@ auto Relocalizer::initialize(const Config& config) -> void {
     score_threshold = config.score_threshold;
     accept_score_threshold = config.accept_score_threshold;
     min_inlier_ratio = config.min_inlier_ratio;
+    max_condition_number = config.max_condition_number;
+    require_full_rank = config.require_full_rank;
+}
+
+auto Relocalizer::ensure_local_map(const PriorMap& map, const Eigen::Vector3f& center) -> bool {
+    // 候选中心位于上次缓存局部图的中心邻域内时直接复用 KD-Tree，避免全局重定位逐候选重复建树
+    const auto reuse_threshold = static_cast<float>(0.25 * map_radius);
+    if (cached_map == &map && cached_center && !latest_local_map->empty()
+        && (*cached_center - center).norm() <= reuse_threshold) {
+        return true;
+    }
+
+    latest_local_map = map.crop(center, map_radius);
+    if (latest_local_map->empty()) {
+        cached_map = nullptr;
+        cached_center.reset();
+        return false;
+    }
+
+    registration.register_map(*latest_local_map);
+    cached_map = &map;
+    cached_center = center;
+    return true;
 }
 
 auto Relocalizer::relocalize(
@@ -34,11 +60,9 @@ auto Relocalizer::relocalize(
     if (scan.empty()) {
         return std::unexpected{std::string{"empty scan pointcloud"}};
     }
-    latest_local_map = map.crop(guess * odom_position, map_radius);
-    if (latest_local_map->empty()) {
+    if (!ensure_local_map(map, guess * odom_position)) {
         return std::unexpected{std::string{"empty local map around initial guess"}};
     }
-    registration.register_map(*latest_local_map);
     registration.register_scan(scan);
 
     // 绕机器人位置旋转初值：开局时机器人位于 odom 原点，跟踪丢失时则已远离原点
@@ -87,29 +111,25 @@ auto Relocalizer::refine(
     if (scan.empty()) {
         return std::unexpected{std::string{"empty scan pointcloud"}};
     }
-    latest_local_map = map.crop(guess * odom_position, map_radius);
-    if (latest_local_map->empty()) {
+    if (!ensure_local_map(map, guess * odom_position)) {
         return std::unexpected{std::string{"empty local map around initial guess"}};
     }
-    registration.register_map(*latest_local_map);
     registration.register_scan(scan);
     return accept(registration.match(guess, precise_iterations));
 }
 
 auto Relocalizer::accept(const Registration::Result& result) const
     -> std::expected<Registration::Result, std::string> {
-    if (result.points == 0) {
-        return std::unexpected{std::string{"empty scan after preprocessing"}};
-    }
-    const auto ratio = inlier_ratio(result);
-    if (ratio < min_inlier_ratio) {
-        return std::unexpected{
-            std::format("inlier ratio {:.2f} below {:.2f}", ratio, min_inlier_ratio)};
-    }
-    if (result.fitness > accept_score_threshold) {
-        return std::unexpected{std::format(
-            "fitness {:.4f} exceeds accept threshold {:.4f}", result.fitness,
-            accept_score_threshold)};
+    const auto quality = evaluate_registration_quality(
+        result,
+        {
+            .min_inlier_ratio = min_inlier_ratio,
+            .max_fitness = accept_score_threshold,
+            .max_condition_number = max_condition_number,
+            .require_full_rank_for_anchor = require_full_rank,
+        });
+    if (!quality.anchor_valid) {
+        return std::unexpected{quality.reason};
     }
     return result;
 }

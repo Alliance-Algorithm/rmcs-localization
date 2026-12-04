@@ -77,6 +77,36 @@ TEST(DriftFilterTest, PartialObservableOnlyUpdatesStrongDirections) {
     ASSERT_TRUE(updated.has_value());
     EXPECT_GT(updated->translation().x(), 0.02f);
     EXPECT_NEAR(updated->translation().y(), 0.0f, 1e-4f);
+
+    // Joseph 更新后协方差保持严格对称正定
+    const auto& P = filter.current_covariance();
+    EXPECT_TRUE(P.isApprox(P.transpose(), 1e-12));
+    EXPECT_GT(Eigen::SelfAdjointEigenSolver<DriftFilter::Matrix6>{P}.eigenvalues().minCoeff(), 0.0);
+}
+
+TEST(DriftFilterTest, SeparateRotationAndTranslationScales) {
+    auto cfg = make_default_config();
+    cfg.max_observation_sigma = 0.1;  // 平移阈值 0.1 m -> 信息阈值 100
+    cfg.max_rotation_sigma = 0.02;    // 旋转阈值 0.02 rad -> 信息阈值 2500
+
+    DriftFilter filter;
+    filter.initialize(cfg);
+    filter.reset(Eigen::Isometry3f::Identity(), Eigen::Isometry3f::Identity());
+
+    // 旋转信息 500（低于 2500 不可观），平移信息 500（高于 100 可观）
+    DriftFilter::Matrix6 info = DriftFilter::Matrix6::Zero();
+    info(2, 2) = 500.0;
+    info(3, 3) = 500.0;
+
+    const Eigen::Isometry3f measured =
+        Eigen::Translation3f{0.05f, 0.0f, 0.0f}
+        * Eigen::AngleAxisf{0.05f, Eigen::Vector3f::UnitZ()};
+    const auto updated = filter.update(measured, info);
+
+    ASSERT_TRUE(updated.has_value());
+    EXPECT_GT(updated->translation().x(), 0.02f);
+    const float yaw = std::atan2(updated->linear()(1, 0), updated->linear()(0, 0));
+    EXPECT_NEAR(yaw, 0.0f, 1e-4f);
 }
 
 } // namespace
