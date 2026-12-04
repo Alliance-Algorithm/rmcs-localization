@@ -59,12 +59,14 @@ auto KeyframeGraph::initialize(const Config& config) -> void {
         diagonal_covariance(config.loop_rotation_sigma, config.loop_translation_sigma);
     bridge_covariance =
         diagonal_covariance(config.bridge_rotation_sigma, config.bridge_translation_sigma);
+    consistency_checker.reconfigure(config.loop_consistency);
 }
 
 auto KeyframeGraph::reset(const Eigen::Isometry3f& world_from_odom) -> void {
     anchor_world_from_odom = to_double(world_from_odom);
     keyframes.clear();
     edges.clear();
+    consistency_checker.clear();
 }
 
 auto KeyframeGraph::needs_keyframe(const Eigen::Isometry3f& odom_from_base) const -> bool {
@@ -100,6 +102,17 @@ auto KeyframeGraph::add_keyframe(const PointCloud& scan, const Eigen::Isometry3f
     edges.push_back({index - 1, index, motion, current.covariance.inverse(), std::nullopt});
     keyframes.push_back(std::move(current));
     if (!loop) {
+        return {latest_world_from_odom(), std::nullopt};
+    }
+
+    const LoopConsistencyChecker::CandidateRecord record{
+        .from_index = loop->index,
+        .to_index = index,
+        .from_pose = keyframes[loop->index].world_from_level,
+        .to_pose = keyframes[index].world_from_level,
+        .measured_from_to = loop->from_to,
+    };
+    if (!consistency_checker.accept(record)) {
         return {latest_world_from_odom(), std::nullopt};
     }
 
@@ -219,10 +232,17 @@ auto KeyframeGraph::find_loop(
 
         registration.register_map(*keyframe.cloud);
         const auto result = registration.match(to_float(guess), registration_iterations);
+        if (result.points == 0) {
+            continue;
+        }
         const auto inlier_ratio =
             static_cast<double>(result.inliers) / static_cast<double>(result.points);
         if (result.fitness > max_fitness || inlier_ratio < min_inlier_ratio
             || result.fitness >= best_fitness) {
+            continue;
+        }
+        const auto measured = to_double(result.transformation);
+        if (!consistency_checker.validate_geometry(measured)) {
             continue;
         }
         best_fitness = result.fitness;

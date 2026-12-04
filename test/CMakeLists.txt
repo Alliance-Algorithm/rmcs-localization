@@ -15,3 +15,9 @@ target_link_libraries(test_registration rmcs_localization_core)
 
 ament_add_gtest(test_conditioning test_conditioning.cc)
 target_link_libraries(test_conditioning rmcs_localization_core)
+
+ament_add_gtest(test_state_machine test_state_machine.cc)
+target_link_libraries(test_state_machine rmcs_localization_core)
+
+ament_add_gtest(test_loop_consistency test_loop_consistency.cc)
+target_link_libraries(test_loop_consistency rmcs_localization_core)

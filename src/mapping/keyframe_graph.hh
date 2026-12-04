@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/lie.hh"
+#include "mapping/loop_consistency.hh"
 #include "registration/registration.hh"
 #include "registration/scan_context.hh"
 
@@ -49,6 +50,7 @@ public:
         double loop_translation_sigma{0.05};
         double bridge_rotation_sigma{};
         double bridge_translation_sigma{1.0};
+        LoopConsistencyChecker::Config loop_consistency{};
     };
 
     struct Update {
@@ -124,6 +126,7 @@ private:
 
     Registration registration;
     ScanContext::Config descriptor_config{};
+    LoopConsistencyChecker consistency_checker;
 
     double keyframe_distance{};
     double keyframe_angle{};

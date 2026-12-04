@@ -4,6 +4,7 @@
 #include "localization/global_relocalizer.hh"
 #include "localization/prior_map.hh"
 #include "localization/relocalizer.hh"
+#include "localization/state_machine.hh"
 #include "localization/tracker.hh"
 #include "mapping/keyframe_graph.hh"
 #include "odometry/divergence_monitor.hh"
@@ -130,14 +131,12 @@ struct LocalizationNode : rclcpp::Node {
     // 以下状态仅 executor 线程访问，无竞争
     static constexpr auto kOdometryResetTimeout = std::chrono::seconds{3};
 
-    std::uint64_t current_generation = 0;   // 单调代次：隔离重置/手动重定位前的旧异步任务
+    HealthStateMachine health;              // 5 态健康模型 + 单调代次隔离
     std::string current_mode;               // red / blue / recovery / global
     Eigen::Isometry3f relocalization_guess{Eigen::Isometry3f::Identity()};
     Eigen::Isometry3f world_from_odom{Eigen::Isometry3f::Identity()};
     Eigen::Isometry3f last_trusted_world_from_base{Eigen::Isometry3f::Identity()};
     bool localized = false;
-    bool tf_frozen = false;
-    int tracking_failures = 0;
     int recovery_failures = 0;
     int loop_relocalization_attempts = 0;
     double latest_tracking_stamp = 0.0;
@@ -191,20 +190,20 @@ struct LocalizationNode : rclcpp::Node {
                 }
                 finish_tracking(tracking_job.get());
             }
-            if (const auto& reason = divergence_monitor.diverged()) {
-                log::error("odometry diverged: %s", reason->c_str());
+            if (const auto& reason = divergence_monitor.check_timeout()) {
+                log::error("odometry fault: %s", reason->c_str());
+                health.on_fault(*reason);
                 return State::RESETTING;
             }
             if (accept_request()) {
                 return State::RELOCALIZING;
             }
-            if (tracking_failures >= config.max_tracking_failures) {
-                log::warn("tracking lost after %d rejections, start recovery", tracking_failures);
-                ++current_generation;
-                tf_frozen = true;
+            if (health.status() == HealthStatus::SUSPECT) {
+                log::warn(
+                    "tracking suspect after %d rejections, start recovery",
+                    health.consecutive_conflicts());
                 current_mode = "recovery";
                 relocalization_guess = world_from_odom;
-                tracking_failures = 0;
                 return State::RELOCALIZING;
             }
             start_tracking();
@@ -212,8 +211,9 @@ struct LocalizationNode : rclcpp::Node {
         });
         fsm.use<State::RESETTING>(
             [this] {
-                ++current_generation;
-                tf_frozen = true;
+                if (health.status() != HealthStatus::LOST) {
+                    health.on_fault("entering resetting state");
+                }
                 odometry_reset_done = false;
                 odometry_reset_pending = false;
                 loop_relocalization_attempts = 0;
@@ -256,8 +256,9 @@ struct LocalizationNode : rclcpp::Node {
                 }
                 finish_mapping(mapping_job.get());
             }
-            if (const auto& reason = divergence_monitor.diverged()) {
-                log::error("odometry diverged: %s", reason->c_str());
+            if (const auto& reason = divergence_monitor.check_timeout()) {
+                log::error("odometry fault: %s", reason->c_str());
+                health.on_fault(*reason);
                 return State::RESETTING;
             }
             if (accept_request()) {
@@ -359,13 +360,13 @@ struct LocalizationNode : rclcpp::Node {
         if (request == 0) {
             return false;
         }
-        ++current_generation;
+        const auto generation = health.advance_generation();
         current_mode = request == 1 ? "red" : "blue";
         relocalization_guess = config.initial_world_to_odom(current_mode);
         scan_window.clear();
         log::info(
             "received %s relocalization request (gen=%lu)", current_mode.c_str(),
-            static_cast<unsigned long>(current_generation));
+            static_cast<unsigned long>(generation));
         return true;
     }
 
@@ -384,7 +385,7 @@ struct LocalizationNode : rclcpp::Node {
         }
 
         auto scan = scan_window.merge(config.collect_duration);
-        const auto generation = current_generation;
+        const auto generation = health.generation();
         log::info("relocalizing (%s) with %zu points", current_mode.c_str(), scan.size());
 
         relocalization_job = std::async(
@@ -399,11 +400,11 @@ struct LocalizationNode : rclcpp::Node {
     }
 
     auto finish_relocalization(const RelocalizationJob& job) -> State {
-        if (job.generation != current_generation) {
+        if (job.generation != health.generation()) {
             log::warn(
                 "discarded stale relocalization job (gen=%lu, current=%lu)",
                 static_cast<unsigned long>(job.generation),
-                static_cast<unsigned long>(current_generation));
+                static_cast<unsigned long>(health.generation()));
             return localized ? State::TRACKING : State::WAITING;
         }
         latest_origin_pointcloud = relocalizer.local_map();
@@ -417,6 +418,8 @@ struct LocalizationNode : rclcpp::Node {
             // 恢复连续失败说明里程计已偏出局部重定位的收敛范围，交给前端重置 + 全局重定位
             if (++recovery_failures >= config.max_recovery_failures) {
                 log::error("recovery failed %d times, reset odometry", recovery_failures);
+                health.on_fault(
+                    std::format("recovery failed {} times", recovery_failures));
                 return State::RESETTING;
             }
             return State::TRACKING;
@@ -433,11 +436,11 @@ struct LocalizationNode : rclcpp::Node {
         }
         odometry_reset_pending = true;
         odometry_reset_sent_time = std::chrono::steady_clock::now();
-        const auto reset_generation = current_generation;
+        const auto reset_generation = health.generation();
         reset_client->async_send_request(
             std::make_shared<std_srvs::srv::Trigger::Request>(),
             [this, reset_generation](rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture future) {
-                if (reset_generation != current_generation) {
+                if (reset_generation != health.generation()) {
                     log::warn("discarded stale odometry reset response");
                     return;
                 }
@@ -470,7 +473,7 @@ struct LocalizationNode : rclcpp::Node {
         }
         current_mode = "global";
         auto scan = scan_window.merge(config.collect_duration);
-        const auto generation = current_generation;
+        const auto generation = health.generation();
         log::info("global relocalizing with %zu points", scan.size());
 
         relocalization_job = std::async(
@@ -486,11 +489,11 @@ struct LocalizationNode : rclcpp::Node {
     }
 
     auto finish_global_relocalization(const RelocalizationJob& job) -> State {
-        if (job.generation != current_generation) {
+        if (job.generation != health.generation()) {
             log::warn(
                 "discarded stale global relocalization job (gen=%lu, current=%lu)",
                 static_cast<unsigned long>(job.generation),
-                static_cast<unsigned long>(current_generation));
+                static_cast<unsigned long>(health.generation()));
             return State::GLOBAL_RELOCALIZING;
         }
         latest_origin_pointcloud = relocalizer.local_map();
@@ -511,15 +514,13 @@ struct LocalizationNode : rclcpp::Node {
 
         // scan 在 odom 系、地图在 world 系，配准结果即 world->odom
         // 重定位意味着旧估计不可信，推进代次并直接跳变到新结果
-        ++current_generation;
+        health.on_relocalization_succeeded(std::format("relocalization ({}) succeeded", current_mode));
         world_from_odom = result.transformation;
         last_trusted_world_from_base = world_from_odom * odom_from_base;
         drift_filter.reset(world_from_odom, odom_from_base);
         divergence_monitor.reset();
         smoother.reset(world_from_odom);
         localized = true;
-        tf_frozen = false;
-        tracking_failures = 0;
         recovery_failures = 0;
         update_mapped_pointcloud(scan);
 
@@ -540,12 +541,12 @@ struct LocalizationNode : rclcpp::Node {
 
     // 无图模式以开局 red/blue 初始位姿定义 world，重新触发时从头建图
     auto start_mapping() -> State {
+        health.on_relocalization_succeeded("mapping started");
         world_from_odom = relocalization_guess;
         keyframe_graph.reset(world_from_odom);
         smoother.reset(world_from_odom);
         divergence_monitor.reset();
         localized = true;
-        tf_frozen = false;
         log::info("mapping started (%s)", current_mode.c_str());
         return State::MAPPING;
     }
@@ -559,7 +560,7 @@ struct LocalizationNode : rclcpp::Node {
             return;
         }
 
-        const auto generation = current_generation;
+        const auto generation = health.generation();
         mapping_job = std::async(
             std::launch::async,
             [this, generation, scan = scan_window.merge(config.keyframe_window),
@@ -572,11 +573,11 @@ struct LocalizationNode : rclcpp::Node {
     }
 
     auto finish_mapping(const MappingJob& job) -> void {
-        if (job.generation != current_generation) {
+        if (job.generation != health.generation()) {
             log::warn(
                 "discarded stale mapping job (gen=%lu, current=%lu)",
                 static_cast<unsigned long>(job.generation),
-                static_cast<unsigned long>(current_generation));
+                static_cast<unsigned long>(health.generation()));
             return;
         }
         const auto& update = *job.result;
@@ -604,7 +605,7 @@ struct LocalizationNode : rclcpp::Node {
         const auto bridge_on_failure =
             ++loop_relocalization_attempts >= config.max_loop_relocalization_attempts;
         auto scan = scan_window.merge(config.collect_duration);
-        const auto generation = current_generation;
+        const auto generation = health.generation();
         log::info(
             "loop relocalizing with %zu points (attempt %d/%d)", scan.size(),
             loop_relocalization_attempts, config.max_loop_relocalization_attempts);
@@ -624,11 +625,11 @@ struct LocalizationNode : rclcpp::Node {
     }
 
     auto finish_loop_relocalization(const MappingJob& job) -> State {
-        if (job.generation != current_generation) {
+        if (job.generation != health.generation()) {
             log::warn(
                 "discarded stale loop relocalization job (gen=%lu, current=%lu)",
                 static_cast<unsigned long>(job.generation),
-                static_cast<unsigned long>(current_generation));
+                static_cast<unsigned long>(health.generation()));
             return State::LOOP_RELOCALIZING;
         }
         if (!job.result) {
@@ -638,12 +639,11 @@ struct LocalizationNode : rclcpp::Node {
         }
 
         // 新 odom 系与旧估计无关，推进代次并直接跳变
-        ++current_generation;
+        health.on_relocalization_succeeded("loop relocalization succeeded");
         world_from_odom = job.result->world_from_odom;
         last_trusted_world_from_base = world_from_odom * job.odom_from_base;
         smoother.reset(world_from_odom);
         divergence_monitor.reset();
-        tf_frozen = false;
         update_mapped_pointcloud(job.scan);
         if (job.result->loop) {
             log::info("loop relocalization joined keyframe %zu", *job.result->loop);
@@ -667,7 +667,7 @@ struct LocalizationNode : rclcpp::Node {
         }
         latest_tracking_stamp = stamp;
 
-        const auto generation = current_generation;
+        const auto generation = health.generation();
         tracking_job = std::async(
             std::launch::async,
             [this, generation, scan = scan_window.merge(config.tracking_window),
@@ -679,11 +679,11 @@ struct LocalizationNode : rclcpp::Node {
     }
 
     auto finish_tracking(const TrackingJob& job) -> void {
-        if (job.generation != current_generation) {
+        if (job.generation != health.generation()) {
             log::warn(
                 "discarded stale tracking job (gen=%lu, current=%lu)",
                 static_cast<unsigned long>(job.generation),
-                static_cast<unsigned long>(current_generation));
+                static_cast<unsigned long>(health.generation()));
             return;
         }
         drift_filter.predict(job.odom_from_base);
@@ -695,23 +695,23 @@ struct LocalizationNode : rclcpp::Node {
             return;
         }
 
-        tracking_failures = 0;
-        tf_frozen = false;
+        health.on_tracking_accepted();
         world_from_odom = *estimate;
         last_trusted_world_from_base = world_from_odom * job.odom_from_base;
         smoother.set_target(world_from_odom);
         update_mapped_pointcloud(job.scan);
     }
 
-    // 弱观测只说明此刻缺少信息，继续沿用里程计；只有连续冲突才触发恢复重定位
+    // 弱观测只说明此刻缺少信息，继续沿用里程计；只有连续冲突才降级并在达阈值后进入 SUSPECT
     auto reject_observation(const Rejection& rejection) -> void {
         if (rejection.kind == Rejection::Kind::WEAK) {
             log::warn("weak observation skipped: %s", rejection.reason.c_str());
             return;
         }
-        ++tracking_failures;
+        health.on_tracking_conflict(rejection.reason, config.max_tracking_failures);
         log::warn(
-            "tracking rejected (%d/%d): %s", tracking_failures, config.max_tracking_failures,
+            "tracking rejected (%d/%d, health=%s): %s", health.consecutive_conflicts(),
+            config.max_tracking_failures, HealthStateMachine::status_name(health.status()),
             rejection.reason.c_str());
     }
 
@@ -734,7 +734,7 @@ struct LocalizationNode : rclcpp::Node {
         if (!localized) {
             return;
         }
-        const auto dt = tf_frozen ? 0.0f : static_cast<float>(config.output_period);
+        const auto dt = health.tf_frozen() ? 0.0f : static_cast<float>(config.output_period);
         const auto& output = smoother.step(dt);
 
         // 时间戳前推一小段：下游按最新传感器时间查询 world -> odom 时无需等待下一次发布

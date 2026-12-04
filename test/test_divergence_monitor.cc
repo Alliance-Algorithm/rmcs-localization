@@ -61,4 +61,22 @@ TEST(DivergenceMonitorTest, VerticalSpeedTriggers) {
     EXPECT_TRUE(monitor.diverged().has_value());
 }
 
+TEST(DivergenceMonitorTest, StreamTimeoutTriggersAfterFirstSample) {
+    auto cfg = make_config();
+    cfg.stream_timeout = 0.5;
+    DivergenceMonitor monitor;
+    monitor.initialize(cfg);
+
+    const auto t0 = DivergenceMonitor::Clock::now();
+    // 尚未收到任何帧时不报超时
+    EXPECT_FALSE(monitor.check_timeout(t0 + std::chrono::seconds{5}).has_value());
+
+    monitor.push(0.0, Eigen::Vector3d::Zero(), t0);
+    EXPECT_FALSE(monitor.check_timeout(t0 + std::chrono::milliseconds{200}).has_value());
+    EXPECT_TRUE(monitor.check_timeout(t0 + std::chrono::milliseconds{800}).has_value());
+
+    monitor.reset();
+    EXPECT_FALSE(monitor.diverged().has_value());
+}
+
 } // namespace
