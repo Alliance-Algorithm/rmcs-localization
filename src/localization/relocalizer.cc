@@ -31,7 +31,13 @@ auto Relocalizer::initialize(const Config& config) -> void {
 auto Relocalizer::relocalize(
     const PriorMap& map, const PointCloud& scan, const Eigen::Isometry3f& guess,
     const Eigen::Vector3f& odom_position) -> std::expected<Registration::Result, std::string> {
+    if (scan.empty()) {
+        return std::unexpected{std::string{"empty scan pointcloud"}};
+    }
     latest_local_map = map.crop(guess * odom_position, map_radius);
+    if (latest_local_map->empty()) {
+        return std::unexpected{std::string{"empty local map around initial guess"}};
+    }
     registration.register_map(*latest_local_map);
     registration.register_scan(scan);
 
@@ -78,7 +84,13 @@ auto Relocalizer::relocalize(
 auto Relocalizer::refine(
     const PriorMap& map, const PointCloud& scan, const Eigen::Isometry3f& guess,
     const Eigen::Vector3f& odom_position) -> std::expected<Registration::Result, std::string> {
+    if (scan.empty()) {
+        return std::unexpected{std::string{"empty scan pointcloud"}};
+    }
     latest_local_map = map.crop(guess * odom_position, map_radius);
+    if (latest_local_map->empty()) {
+        return std::unexpected{std::string{"empty local map around initial guess"}};
+    }
     registration.register_map(*latest_local_map);
     registration.register_scan(scan);
     return accept(registration.match(guess, precise_iterations));
@@ -86,6 +98,9 @@ auto Relocalizer::refine(
 
 auto Relocalizer::accept(const Registration::Result& result) const
     -> std::expected<Registration::Result, std::string> {
+    if (result.points == 0) {
+        return std::unexpected{std::string{"empty scan after preprocessing"}};
+    }
     const auto ratio = inlier_ratio(result);
     if (ratio < min_inlier_ratio) {
         return std::unexpected{

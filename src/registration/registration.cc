@@ -30,9 +30,16 @@ struct Registration::Impl {
     pcl::StatisticalOutlierRemoval<Point> outlier_removal_filter;
 
     auto preprocess(const PointCloud& input) -> std::shared_ptr<PointCloud> {
+        if (input.empty()) {
+            return std::make_shared<PointCloud>();
+        }
+
         auto downsampled = std::make_shared<PointCloud>();
         voxel_grid_filter.setInputCloud(input.makeShared());
         voxel_grid_filter.filter(*downsampled);
+        if (downsampled->empty()) {
+            return downsampled;
+        }
 
         auto output = std::make_shared<PointCloud>();
         outlier_removal_filter.setInputCloud(downsampled);
@@ -41,6 +48,17 @@ struct Registration::Impl {
     }
 
     auto align(const Eigen::Isometry3f& guess, int iterations) -> Result {
+        if (!target || target->empty() || !source || source->empty() || (icp && !target_tree)) {
+            return {
+                .transformation = guess,
+                .fitness = std::numeric_limits<double>::max(),
+                .points = source ? source->size() : 0,
+                .inliers = 0,
+                .error = std::numeric_limits<double>::max(),
+                .hessian = Hessian::Zero(),
+            };
+        }
+
         if (icp) {
             icp->optimizer.max_iterations = iterations;
             const auto result = icp->align(
@@ -106,6 +124,10 @@ auto Registration::initialize(const Config& config) -> void {
 
 auto Registration::register_map(const PointCloud& map) -> void {
     pimpl->target = pimpl->preprocess(map);
+    if (pimpl->target->empty()) {
+        pimpl->target_tree.reset();
+        return;
+    }
     if (pimpl->icp) {
         pimpl->target_tree = std::make_shared<small_gicp::KdTree<PointCloud>>(
             pimpl->target, small_gicp::KdTreeBuilderOMP(pimpl->threads));
@@ -116,6 +138,9 @@ auto Registration::register_map(const PointCloud& map) -> void {
 
 auto Registration::register_scan(const PointCloud& scan) -> void {
     pimpl->source = pimpl->preprocess(scan);
+    if (pimpl->source->empty()) {
+        return;
+    }
     if (pimpl->gicp) {
         pimpl->gicp->setInputSource(pimpl->source);
     }

@@ -19,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <fcntl.h>
 #include <format>
 #include <future>
@@ -59,9 +60,10 @@ struct LocalizationNode : rclcpp::Node {
     using PointCloud = Registration::PointCloud;
     using log = util::Log<[] { return "rmcs_localization"; }>;
 
-    // 一次配准任务的输入与结果，输入随结果一起返回，供 executor 线程继续使用
+    // 一次配准任务的输入与结果，输入与代次随结果一起返回，供 executor 线程校验后提交
     template <typename Result>
     struct Job {
+        std::uint64_t generation;
         PointCloud scan;
         Eigen::Isometry3f odom_from_base;
         Result result;
@@ -126,20 +128,26 @@ struct LocalizationNode : rclcpp::Node {
     std::atomic<int> relocalize_request{0}; // 0=none, 1=red, 2=blue
 
     // 以下状态仅 executor 线程访问，无竞争
+    static constexpr auto kOdometryResetTimeout = std::chrono::seconds{3};
+
+    std::uint64_t current_generation = 0;   // 单调代次：隔离重置/手动重定位前的旧异步任务
     std::string current_mode;               // red / blue / recovery / global
     Eigen::Isometry3f relocalization_guess{Eigen::Isometry3f::Identity()};
     Eigen::Isometry3f world_from_odom{Eigen::Isometry3f::Identity()};
     Eigen::Isometry3f last_trusted_world_from_base{Eigen::Isometry3f::Identity()};
     bool localized = false;
+    bool tf_frozen = false;
     int tracking_failures = 0;
     int recovery_failures = 0;
     int loop_relocalization_attempts = 0;
     double latest_tracking_stamp = 0.0;
+    double latest_pointcloud_stamp = 0.0;
 
-    // 重置前已发出的点云属于旧 odom 系，重置完成后丢弃不晚于该时刻的点云
+    // 重置前已发出的点云属于旧 odom 系，重置完成后丢弃不晚于该时刻的点云（与点云消息同时间基）
     double discard_pointcloud_before = 0.0;
     bool odometry_reset_pending = false;
     bool odometry_reset_done = false;
+    std::chrono::steady_clock::time_point odometry_reset_sent_time{};
 
     std::shared_ptr<PointCloud> latest_origin_pointcloud = std::make_shared<PointCloud>();
     std::shared_ptr<PointCloud> latest_mapped_pointcloud = std::make_shared<PointCloud>();
@@ -192,6 +200,8 @@ struct LocalizationNode : rclcpp::Node {
             }
             if (tracking_failures >= config.max_tracking_failures) {
                 log::warn("tracking lost after %d rejections, start recovery", tracking_failures);
+                ++current_generation;
+                tf_frozen = true;
                 current_mode = "recovery";
                 relocalization_guess = world_from_odom;
                 tracking_failures = 0;
@@ -202,13 +212,24 @@ struct LocalizationNode : rclcpp::Node {
         });
         fsm.use<State::RESETTING>(
             [this] {
+                ++current_generation;
+                tf_frozen = true;
                 odometry_reset_done = false;
                 odometry_reset_pending = false;
                 loop_relocalization_attempts = 0;
             },
             [this]() -> State {
+                if (accept_request()) {
+                    return prior_map ? State::RELOCALIZING : start_mapping();
+                }
                 if (odometry_reset_done) {
                     return prior_map ? State::GLOBAL_RELOCALIZING : State::LOOP_RELOCALIZING;
+                }
+                if (odometry_reset_pending
+                    && std::chrono::steady_clock::now() - odometry_reset_sent_time
+                           >= kOdometryResetTimeout) {
+                    log::warn("odometry reset request timed out, retrying");
+                    odometry_reset_pending = false;
                 }
                 if (!odometry_reset_pending) {
                     request_odometry_reset();
@@ -272,6 +293,7 @@ struct LocalizationNode : rclcpp::Node {
             config.pointcloud_topic, rclcpp::SensorDataQoS(),
             [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) {
                 const auto stamp = rclcpp::Time{msg->header.stamp}.seconds();
+                latest_pointcloud_stamp = std::max(latest_pointcloud_stamp, stamp);
                 if (stamp <= discard_pointcloud_before) {
                     return;
                 }
@@ -331,16 +353,19 @@ struct LocalizationNode : rclcpp::Node {
             service_thread.join();
     }
 
-    // 取走待处理的触发请求：清空点云窗口，保证重定位只使用触发之后的数据
+    // 取走待处理的触发请求：推进代次并清空点云窗口，保证重定位只使用触发之后的数据
     auto accept_request() -> bool {
         const auto request = relocalize_request.exchange(0, std::memory_order_relaxed);
         if (request == 0) {
             return false;
         }
+        ++current_generation;
         current_mode = request == 1 ? "red" : "blue";
         relocalization_guess = config.initial_world_to_odom(current_mode);
         scan_window.clear();
-        log::info("received %s relocalization request", current_mode.c_str());
+        log::info(
+            "received %s relocalization request (gen=%lu)", current_mode.c_str(),
+            static_cast<unsigned long>(current_generation));
         return true;
     }
 
@@ -359,18 +384,28 @@ struct LocalizationNode : rclcpp::Node {
         }
 
         auto scan = scan_window.merge(config.collect_duration);
+        const auto generation = current_generation;
         log::info("relocalizing (%s) with %zu points", current_mode.c_str(), scan.size());
 
         relocalization_job = std::async(
-            std::launch::async, [this, scan = std::move(scan), guess = relocalization_guess,
-                                 odom_from_base = *odom_from_base]() mutable {
+            std::launch::async,
+            [this, generation, scan = std::move(scan), guess = relocalization_guess,
+             odom_from_base = *odom_from_base]() mutable {
                 auto result = relocalizer.relocalize(
                     *prior_map, scan, guess, odom_from_base.translation());
-                return RelocalizationJob{std::move(scan), odom_from_base, std::move(result)};
+                return RelocalizationJob{
+                    generation, std::move(scan), odom_from_base, std::move(result)};
             });
     }
 
     auto finish_relocalization(const RelocalizationJob& job) -> State {
+        if (job.generation != current_generation) {
+            log::warn(
+                "discarded stale relocalization job (gen=%lu, current=%lu)",
+                static_cast<unsigned long>(job.generation),
+                static_cast<unsigned long>(current_generation));
+            return localized ? State::TRACKING : State::WAITING;
+        }
         latest_origin_pointcloud = relocalizer.local_map();
         if (!job.result) {
             log::error("relocalization rejected: %s", job.result.error().c_str());
@@ -391,16 +426,30 @@ struct LocalizationNode : rclcpp::Node {
     }
 
     // 前端重置后 odom 原点落在重置时的 base_link 处，先用最后可信位姿近似 world->odom，
-    // 并丢弃旧 odom 系下的点云与 TF，避免与新 odom 系混用
+    // 并以点云消息自身时间基丢弃旧 odom 系下的点云与 TF，避免与新 odom 系混用
     auto request_odometry_reset() -> void {
         if (!reset_client->service_is_ready()) {
             return;
         }
         odometry_reset_pending = true;
+        odometry_reset_sent_time = std::chrono::steady_clock::now();
+        const auto reset_generation = current_generation;
         reset_client->async_send_request(
             std::make_shared<std_srvs::srv::Trigger::Request>(),
-            [this](rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture) {
-                discard_pointcloud_before = now().seconds();
+            [this, reset_generation](rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture future) {
+                if (reset_generation != current_generation) {
+                    log::warn("discarded stale odometry reset response");
+                    return;
+                }
+                const auto response = future.get();
+                if (!response || !response->success) {
+                    log::error(
+                        "odometry reset rejected: %s",
+                        response ? response->message.c_str() : "null response");
+                    odometry_reset_pending = false;
+                    return;
+                }
+                discard_pointcloud_before = latest_pointcloud_stamp;
                 scan_window.clear();
                 tf_buffer->clear();
                 world_from_odom = lie::level(last_trusted_world_from_base);
@@ -421,19 +470,29 @@ struct LocalizationNode : rclcpp::Node {
         }
         current_mode = "global";
         auto scan = scan_window.merge(config.collect_duration);
+        const auto generation = current_generation;
         log::info("global relocalizing with %zu points", scan.size());
 
         relocalization_job = std::async(
             std::launch::async,
-            [this, scan = std::move(scan), hint = last_trusted_world_from_base.translation(),
+            [this, generation, scan = std::move(scan),
+             hint = last_trusted_world_from_base.translation(),
              odom_from_base = *odom_from_base]() mutable {
                 auto result = global_relocalizer.relocalize(
                     relocalizer, *prior_map, scan, odom_from_base.translation(), hint);
-                return RelocalizationJob{std::move(scan), odom_from_base, std::move(result)};
+                return RelocalizationJob{
+                    generation, std::move(scan), odom_from_base, std::move(result)};
             });
     }
 
     auto finish_global_relocalization(const RelocalizationJob& job) -> State {
+        if (job.generation != current_generation) {
+            log::warn(
+                "discarded stale global relocalization job (gen=%lu, current=%lu)",
+                static_cast<unsigned long>(job.generation),
+                static_cast<unsigned long>(current_generation));
+            return State::GLOBAL_RELOCALIZING;
+        }
         latest_origin_pointcloud = relocalizer.local_map();
         if (!job.result) {
             // 换一批新的点云再试：同一位置反复检索得到的候选不会变化
@@ -448,16 +507,18 @@ struct LocalizationNode : rclcpp::Node {
 
     auto apply_relocalization(const RelocalizationJob& job, const Registration::Result& result)
         -> void {
-        const auto& [scan, odom_from_base, _] = job;
+        const auto& [_, scan, odom_from_base, __] = job;
 
         // scan 在 odom 系、地图在 world 系，配准结果即 world->odom
-        // 重定位意味着旧估计不可信，输出直接跳变到新结果
+        // 重定位意味着旧估计不可信，推进代次并直接跳变到新结果
+        ++current_generation;
         world_from_odom = result.transformation;
         last_trusted_world_from_base = world_from_odom * odom_from_base;
         drift_filter.reset(world_from_odom, odom_from_base);
         divergence_monitor.reset();
         smoother.reset(world_from_odom);
         localized = true;
+        tf_frozen = false;
         tracking_failures = 0;
         recovery_failures = 0;
         update_mapped_pointcloud(scan);
@@ -484,6 +545,7 @@ struct LocalizationNode : rclcpp::Node {
         smoother.reset(world_from_odom);
         divergence_monitor.reset();
         localized = true;
+        tf_frozen = false;
         log::info("mapping started (%s)", current_mode.c_str());
         return State::MAPPING;
     }
@@ -497,17 +559,26 @@ struct LocalizationNode : rclcpp::Node {
             return;
         }
 
+        const auto generation = current_generation;
         mapping_job = std::async(
             std::launch::async,
-            [this, scan = scan_window.merge(config.keyframe_window),
+            [this, generation, scan = scan_window.merge(config.keyframe_window),
              odom_from_base = *odom_from_base]() mutable {
                 auto result = std::expected<KeyframeGraph::Update, std::string>{
                     keyframe_graph.add_keyframe(scan, odom_from_base)};
-                return MappingJob{std::move(scan), odom_from_base, std::move(result)};
+                return MappingJob{
+                    generation, std::move(scan), odom_from_base, std::move(result)};
             });
     }
 
     auto finish_mapping(const MappingJob& job) -> void {
+        if (job.generation != current_generation) {
+            log::warn(
+                "discarded stale mapping job (gen=%lu, current=%lu)",
+                static_cast<unsigned long>(job.generation),
+                static_cast<unsigned long>(current_generation));
+            return;
+        }
         const auto& update = *job.result;
         world_from_odom = update.world_from_odom;
         last_trusted_world_from_base = world_from_odom * job.odom_from_base;
@@ -533,35 +604,46 @@ struct LocalizationNode : rclcpp::Node {
         const auto bridge_on_failure =
             ++loop_relocalization_attempts >= config.max_loop_relocalization_attempts;
         auto scan = scan_window.merge(config.collect_duration);
+        const auto generation = current_generation;
         log::info(
             "loop relocalizing with %zu points (attempt %d/%d)", scan.size(),
             loop_relocalization_attempts, config.max_loop_relocalization_attempts);
 
         mapping_job = std::async(
             std::launch::async,
-            [this, scan = std::move(scan), odom_from_base = *odom_from_base,
+            [this, generation, scan = std::move(scan), odom_from_base = *odom_from_base,
              hint = last_trusted_world_from_base.translation(), estimate = world_from_odom,
              bridge_on_failure]() mutable {
                 auto result = keyframe_graph.relocalize(scan, odom_from_base, hint);
                 if (!result && bridge_on_failure) {
                     result = keyframe_graph.bridge(scan, odom_from_base, estimate);
                 }
-                return MappingJob{std::move(scan), odom_from_base, std::move(result)};
+                return MappingJob{
+                    generation, std::move(scan), odom_from_base, std::move(result)};
             });
     }
 
     auto finish_loop_relocalization(const MappingJob& job) -> State {
+        if (job.generation != current_generation) {
+            log::warn(
+                "discarded stale loop relocalization job (gen=%lu, current=%lu)",
+                static_cast<unsigned long>(job.generation),
+                static_cast<unsigned long>(current_generation));
+            return State::LOOP_RELOCALIZING;
+        }
         if (!job.result) {
             log::error("loop relocalization rejected: %s", job.result.error().c_str());
             scan_window.clear();
             return State::LOOP_RELOCALIZING;
         }
 
-        // 新 odom 系与旧估计无关，输出直接跳变
+        // 新 odom 系与旧估计无关，推进代次并直接跳变
+        ++current_generation;
         world_from_odom = job.result->world_from_odom;
         last_trusted_world_from_base = world_from_odom * job.odom_from_base;
         smoother.reset(world_from_odom);
         divergence_monitor.reset();
+        tf_frozen = false;
         update_mapped_pointcloud(job.scan);
         if (job.result->loop) {
             log::info("loop relocalization joined keyframe %zu", *job.result->loop);
@@ -585,16 +667,25 @@ struct LocalizationNode : rclcpp::Node {
         }
         latest_tracking_stamp = stamp;
 
+        const auto generation = current_generation;
         tracking_job = std::async(
             std::launch::async,
-            [this, scan = scan_window.merge(config.tracking_window), guess = world_from_odom,
-             odom_from_base = *odom_from_base]() mutable {
+            [this, generation, scan = scan_window.merge(config.tracking_window),
+             guess = world_from_odom, odom_from_base = *odom_from_base]() mutable {
                 auto result = tracker.track(scan, guess);
-                return TrackingJob{std::move(scan), odom_from_base, std::move(result)};
+                return TrackingJob{
+                    generation, std::move(scan), odom_from_base, std::move(result)};
             });
     }
 
     auto finish_tracking(const TrackingJob& job) -> void {
+        if (job.generation != current_generation) {
+            log::warn(
+                "discarded stale tracking job (gen=%lu, current=%lu)",
+                static_cast<unsigned long>(job.generation),
+                static_cast<unsigned long>(current_generation));
+            return;
+        }
         drift_filter.predict(job.odom_from_base);
         const auto estimate = job.result.and_then([this](const Tracker::Observation& observation) {
             return drift_filter.update(observation.world_from_odom, observation.information);
@@ -605,6 +696,7 @@ struct LocalizationNode : rclcpp::Node {
         }
 
         tracking_failures = 0;
+        tf_frozen = false;
         world_from_odom = *estimate;
         last_trusted_world_from_base = world_from_odom * job.odom_from_base;
         smoother.set_target(world_from_odom);
@@ -638,7 +730,12 @@ struct LocalizationNode : rclcpp::Node {
     }
 
     auto publish_transform() -> void {
-        const auto& output = smoother.step(static_cast<float>(config.output_period));
+        // 首次定位成功前不发布 TF，避免下游导航误以为定位已就绪
+        if (!localized) {
+            return;
+        }
+        const auto dt = tf_frozen ? 0.0f : static_cast<float>(config.output_period);
+        const auto& output = smoother.step(dt);
 
         // 时间戳前推一小段：下游按最新传感器时间查询 world -> odom 时无需等待下一次发布
         auto msg = geometry_msgs::msg::TransformStamped{};
