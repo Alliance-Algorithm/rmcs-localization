@@ -1,0 +1,14 @@
+ament_add_gtest(test_lie test_lie.cc)
+target_link_libraries(test_lie rmcs_localization_core)
+
+ament_add_gtest(test_drift_filter test_drift_filter.cc)
+target_link_libraries(test_drift_filter rmcs_localization_core)
+
+ament_add_gtest(test_scan_context test_scan_context.cc)
+target_link_libraries(test_scan_context rmcs_localization_core)
+
+ament_add_gtest(test_divergence_monitor test_divergence_monitor.cc)
+target_link_libraries(test_divergence_monitor rmcs_localization_core)
+
+ament_add_gtest(test_registration test_registration.cc)
+target_link_libraries(test_registration rmcs_localization_core)

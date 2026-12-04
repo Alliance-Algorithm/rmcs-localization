@@ -128,4 +128,9 @@ install(DIRECTORY config launch map
     DESTINATION share/${PROJECT_NAME}
 )
 
+if(BUILD_TESTING)
+    find_package(ament_cmake_gtest REQUIRED)
+    add_subdirectory(test)
+endif()
+
 ament_package()
