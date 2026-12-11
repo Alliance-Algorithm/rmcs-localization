@@ -17,14 +17,15 @@ public:
         }
     }
 
+    // 参数未设置时返回 fallback
     template <typename T>
-    auto operator()(const std::string& name, T = {}) const -> T {
-        return get_parameter<T>(name);
+    auto operator()(const std::string& name, T fallback = {}) const -> T {
+        return get_parameter<T>(name, std::move(fallback));
     }
 
     template <typename T>
-    auto get_parameter(const std::string& name) const -> T {
-        auto value = T{};
+    auto get_parameter(const std::string& name, T fallback = {}) const -> T {
+        auto value = std::move(fallback);
         node.get_parameter(name, value);
         return value;
     }

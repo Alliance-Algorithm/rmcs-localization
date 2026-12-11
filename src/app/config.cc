@@ -3,6 +3,7 @@
 
 #include <format>
 #include <numbers>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
@@ -18,6 +19,12 @@ auto read_transform(
     -> Eigen::Isometry3f {
     const auto translation_values = p(translation_key, std::vector<double>{});
     const auto orientation_values = p(orientation_key, std::vector<double>{});
+    if (translation_values.size() != 3 || orientation_values.size() != 4) {
+        throw std::invalid_argument{std::format(
+            "invalid transform parameters: {} (size={}, expected 3), {} (size={}, expected 4)",
+            translation_key, translation_values.size(), orientation_key,
+            orientation_values.size())};
+    }
     const auto translation = Eigen::Translation3f{
         static_cast<float>(translation_values[0]),
         static_cast<float>(translation_values[1]),
@@ -60,6 +67,34 @@ auto read_scan_context(const util::quick_paramtetr_reader& p) -> ScanContext::Co
     };
 }
 
+auto read_frontend(const util::quick_paramtetr_reader& p) -> FrontendConfig {
+    auto frontend = FrontendConfig{
+        .type = p("frontend.type", std::string{"point_lio"}),
+        .pointcloud_topic = p("frontend.pointcloud_topic", std::string{}),
+        .odometry_topic = p("frontend.odometry_topic", std::string{}),
+        .pose_source = FrontendConfig::PoseSource::TF,
+        .reset_service = p("frontend.reset_service", std::string{}),
+        .reset_timeout = p("frontend.reset_timeout", 3.0),
+    };
+
+    const auto pose_source = p("frontend.pose_source", std::string{"tf"});
+    if (pose_source == "odometry") {
+        frontend.pose_source = FrontendConfig::PoseSource::ODOMETRY;
+    } else if (pose_source != "tf") {
+        throw std::invalid_argument{std::format(
+            "frontend.pose_source must be \"tf\" or \"odometry\", got \"{}\"", pose_source)};
+    }
+
+    if (frontend.pointcloud_topic.empty()) {
+        throw std::invalid_argument{"frontend.pointcloud_topic must not be empty"};
+    }
+    if (frontend.pose_source == FrontendConfig::PoseSource::ODOMETRY
+        && frontend.odometry_topic.empty()) {
+        throw std::invalid_argument{"frontend.pose_source=odometry requires frontend.odometry_topic"};
+    }
+    return frontend;
+}
+
 } // namespace
 
 auto load_node_config(rclcpp::Node& node) -> NodeConfig {
@@ -76,9 +111,11 @@ auto load_node_config(rclcpp::Node& node) -> NodeConfig {
     config.odom_frame = p("frames.odom", std::string{});
     config.base_frame = p("frames.base", std::string{});
 
-    config.pointcloud_topic = p("subscription.pointcloud", std::string{});
-    config.odometry_topic = p("odometry.topic", std::string{});
-    config.reset_service = p("odometry.reset_service", std::string{});
+    config.frontend = read_frontend(p);
+    config.debug = {
+        .publish_registration_clouds = p("debug.publish_registration_clouds", false),
+        .period = p("debug.period", 1.0),
+    };
     config.use_prior_map = p("use_prior_map", bool{});
     config.map_path = p("map_path", std::string{});
 
@@ -92,6 +129,7 @@ auto load_node_config(rclcpp::Node& node) -> NodeConfig {
 
     config.output_period = p("output.period", double{});
     config.output_stamp_offset = p("output.stamp_offset", double{});
+    config.state_period = p("output.state_period", 1.0);
 
     config.initial_world_from_odom_red =
         read_transform(p, "initial_world_to_odom.red.t", "initial_world_to_odom.red.q");
@@ -132,6 +170,7 @@ auto load_node_config(rclcpp::Node& node) -> NodeConfig {
         .rotation_drift_per_meter = rotation_drift_per_meter,
         .rotation_drift_per_radian = rotation_drift_per_radian,
         .max_observation_sigma = p("filter.max_observation_sigma", double{}),
+        .max_rotation_sigma = p("filter.max_rotation_sigma", 0.0) * kDegToRad,
         .chi2_thresholds = p("filter.chi2_thresholds", std::vector<double>{}),
     };
 
@@ -167,6 +206,7 @@ auto load_node_config(rclcpp::Node& node) -> NodeConfig {
         .max_vertical_speed = p("odometry.max_vertical_speed", double{}),
         .min_dt = p("odometry.min_dt", double{}),
         .min_violations = p("odometry.min_violations", int{}),
+        .stream_timeout = p("odometry.stream_timeout", 1.0),
     };
 
     config.smoother = {

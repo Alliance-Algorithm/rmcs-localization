@@ -1,0 +1,8 @@
+# 触发开局重定位（与 FIFO /tmp/rmcs-localization/relocalize/trigger 等价）
+# 请求入队后立即应答，不等待重定位完成；结果通过 ~/localization_state 的 generation / last_relocalization 观察
+
+# "red" 或 "blue"，忽略大小写与首尾空白
+string mode
+---
+bool accepted
+string message

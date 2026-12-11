@@ -18,7 +18,8 @@ zsh -lc "build-rmcs --packages-select rmcs_localization"
 
 - `map_path`：先验地图 `.pcd` 文件路径
 - `frames.world` / `frames.odom` / `frames.base`：默认 `world` / `odom` / `base_link`
-- `subscription.pointcloud`：输入点云话题，默认 `/cloud_registered_undistort`
+- `frontend.*`：前端输入（点云 / 里程计话题、`odom -> base` 位姿来源、重置服务），切换 Point-LIO / ZLIO / 奥丁之眼只改这一段
+- `debug.publish_registration_clouds`：是否发布配准调试点云
 - `initial_world_to_odom.red` / `initial_world_to_odom.blue`：红蓝方的初始 `world -> odom` 位姿
 
 ### 3. 启动节点
@@ -31,18 +32,25 @@ ros2 launch rmcs_localization launch.py
 
 ### 4. 触发重定位
 
+两种入口等价，多次触发未被处理时只保留最后一次：
+
 ```bash
+# FIFO（兼容现有导航端）
 echo red > /tmp/rmcs-localization/relocalize/trigger
-echo blue > /tmp/rmcs-localization/relocalize/trigger
+# ROS 2 Service，mode 忽略大小写与首尾空白
+ros2 service call /rmcs_localization/relocalize rmcs_localization/srv/Relocalize "{mode: blue}"
 ```
 
-重定位结果（成功/失败 + 位姿）会写入 `/tmp/rmcs-navigation/relocalize/result`，由导航端监听并打印日志。
+服务入队后立即应答（`accepted` / `message`），不等待重定位完成。重定位结果（成功/失败 + 位姿）写入 `/tmp/rmcs-navigation/relocalize/result` 供导航端读取，同时出现在 `~/localization_state` 的 `last_relocalization` 字段。
 
 ### 5. 查看输出
 
 - 动态 TF：`world -> odom`
-- 调试点云：`/rmcs_localization/origin_pointcloud`，最近一次重定位裁剪出的局部地图
-- 调试点云：`/rmcs_localization/mapped_pointcloud`，最近一次被接受的输入点云映射到 `world` 系的结果
+- `/rmcs_localization/localization_pose`（`geometry_msgs/PoseWithCovarianceStamped`）：`world` 系下的 `base` 位姿，与 TF 同频。先验地图模式且位姿可信时填入漂移滤波协方差（ROS 约定 `[x, y, z, rx, ry, rz]`），否则协方差全零
+- `/rmcs_localization/localization_state`（`rmcs_localization/msg/LocalizationState`）：健康态、可信标记、TF 冻结标记、代次、节点阶段与最近一次重定位结果。内容变化时立即发布，否则按 `output.state_period` 心跳；QoS 为 reliable + transient_local
+- 调试点云（`debug.publish_registration_clouds: true` 时才创建，无订阅者时不序列化）：
+  - `/rmcs_localization/origin_pointcloud`：最近一次重定位裁剪出的局部地图
+  - `/rmcs_localization/mapped_pointcloud`：最近一次被接受的输入点云映射到 `world` 系的结果
 
 ## 架构
 
@@ -63,8 +71,7 @@ echo blue > /tmp/rmcs-localization/relocalize/trigger
 
 ```
 src/
-├── main.cc          节点：接线、状态机调度与唯一状态提交边界
-├── app/             ROS 2 参数加载（将 rclcpp::Node 与算法核心隔离）
+├── app/             ROS 2 接线与调度层，唯一依赖 rclcpp 的目录
 ├── common/          零 ROS 依赖公共类型与 SE(3) 李群工具
 ├── odometry/        前端（Point-LIO）输入：点云窗口、发散与断流检测
 ├── registration/    点云配准、Hessian 谱分析、分级验收与 Scan Context
@@ -78,7 +85,13 @@ test/                基于 rmcs_localization_core 静态库的 GTest 单元测�
 
 | 文件 | 职责 |
 |---|---|
-| `main.cc` | 节点：参数、订阅、TF、FIFO 服务、状态机调度；配准在工作线程中执行，不阻塞 TF 输出 |
+| `app/main.cc` | 入口：init / spin / shutdown |
+| `app/localization_node.{hh,cc}` | 状态机调度与唯一状态提交边界；配准在工作线程中执行，不阻塞 TF 输出 |
+| `app/config.{hh,cc}` | 集中读取 ROS 参数，转成各算法模块的纯 C++ Config |
+| `app/frontend_adapter.{hh,cc}` | 前端适配：订阅点云 / 里程计，点云转到 `odom` 系，`odom -> base` 位姿来自 TF 或里程计插值，前端重置后隔离旧数据 |
+| `app/reset_coordinator.{hh,cc}` | 前端重置：`std_srvs/Trigger` 请求、超时重试、按代次丢弃过期应答 |
+| `app/publisher.{hh,cc}` | 输出：TF、`~/localization_pose`、`~/localization_state`、调试点云、FIFO 结果回传 |
+| `app/trigger_service.{hh,cc}` | 重定位触发：FIFO + `~/relocalize` 服务，写入同一个原子请求槽 |
 | `common/lie.hh` | SE(3) 的 exp / log / 伴随矩阵，漂移滤波与位姿图共用 |
 | `common/rejection.hh` | 跟踪拒绝原因：弱观测（WEAK）与冲突观测（CONFLICT） |
 | `odometry/scan_window.hh` | 按时间戳缓存最近的 `odom` 系点云帧并合并 |
@@ -104,7 +117,7 @@ test/                基于 rmcs_localization_core 静态库的 GTest 单元测�
 - `RELOCALIZING`：清空点云窗口，收集 `relocalization.collect_duration` 秒后执行全局重定位。成功后重置漂移滤波，输出直接跳变到新结果并进入 `TRACKING`；失败时若之前已定位过则回到 `TRACKING`，否则回到 `WAITING`。
 - `TRACKING`：每 `tracking.period` 秒取最近 `tracking.window_duration` 秒的点云做一次跟踪。连续出现 `tracking.max_failures` 次冲突观测后，以当前估计为初值进入恢复重定位（`mode=recovery`）。期间可随时重新触发 red/blue 重定位。
 
-- `RESETTING`：跟踪中检测到 Point-LIO 发散，或恢复重定位连续失败 `relocalization.max_recovery_failures` 次后进入。调用 `odometry.reset_service` 让 Point-LIO 以当前位置为原点重新初始化，丢弃旧 `odom` 系下的点云与 TF，输出先用最后可信位姿近似。
+- `RESETTING`：跟踪中检测到 Point-LIO 发散，或恢复重定位连续失败 `relocalization.max_recovery_failures` 次后进入。调用 `frontend.reset_service` 让前端以当前位置为原点重新初始化（`frontend.reset_timeout` 内无应答则重试），丢弃旧 `odom` 系下的点云与 TF，输出先用最后可信位姿近似。`frontend.reset_service` 为空时跳过重置，直接在当前 `odom` 系下全局重定位。
 - `GLOBAL_RELOCALIZING`：在新的 `odom` 系下收集点云后做全局重定位，只检索最后可信位置 `global_relocalization.hint_radius` 范围内的描述子（排除场地对称一侧），对前 `candidates` 个候选逐个精配准，取通过验收且 fitness 最优者。失败则换一批新点云重试，期间可随时触发 red/blue 重定位。
 
 无图模式（`use_prior_map: false`）：

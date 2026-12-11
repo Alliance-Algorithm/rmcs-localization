@@ -14,17 +14,28 @@ rmcs_localization:
       odom: "odom"
       base: "base_link"
 
-    subscription:
-      pointcloud: "/cloud_registered_undistort"
+    # 前端输入（FrontendAdapter）。切换前端只改这一段，示例：
+    #   Point-LIO：pointcloud_topic=/cloud_registered_undistort, odometry_topic=/odom,
+    #              pose_source=tf, reset_service=/reset_odometry
+    #   奥丁之眼： pointcloud_topic=/odin1/cloud_slam, odometry_topic=/odin1/odometry,
+    #              pose_source=odometry（或打开驱动的 odom TF 后用 tf）, reset_service=""
+    #              注意驱动的机体系为 odin1_base_link，需与 frames.base 一致或补一条静态 TF
+    #   ZLIO：     按其实际发布的点云 / 里程计话题填写
+    frontend:
+      type: "point_lio" # 仅用于日志
+      pointcloud_topic: "/cloud_registered_undistort" # frame_id 不是 frames.odom 时按 TF 变换到 odom 系
+      odometry_topic: "/odom" # nav_msgs/Odometry；留空则关闭发散与断流检测
+      pose_source: "tf" # odom -> base 位姿来源："tf" 查询 TF，"odometry" 由 odometry_topic 插值
+      reset_service: "/reset_odometry" # std_srvs/Trigger；留空表示前端不支持重置，发散后直接在当前 odom 系全局重定位
+      reset_timeout: 3.0 # s，重置请求超时后重试
 
-    # Point-LIO 发散检测与重置
+    # 前端发散检测（基于 frontend.odometry_topic）
     odometry:
-      topic: "/odom"
-      reset_service: "/reset_odometry"
       max_speed: 5.0 # m/s，水平速度超过底盘能力即判为发散
       max_vertical_speed: 2.0 # m/s
       min_dt: 0.02 # s，速度差分最小时间间隔，避免高频抖动放大
       min_violations: 3 # 连续超限次数，防止单帧毛刺误触发重置
+      stream_timeout: 1.0 # s，里程计断流超时；<= 0 关闭断流检测
 
     initial_world_to_odom:
       red:
@@ -64,7 +75,7 @@ rmcs_localization:
       max_radius: 15.0 # m
       min_height: 0.2 # m，相对地面
       max_height: 3.0 # m
-      base_height: 0.01 # m，base_link 原点离地高度
+      base_height: 0.04 # m，base_link 原点离地高度
 
     # 全局重定位：Point-LIO 重置后 odom 原点未知，Scan Context 检索候选后精配准（复用 relocalization 的配准参数）
     global_relocalization:
@@ -143,12 +154,19 @@ rmcs_localization:
         translation_per_meter: 0.02
         rotation_per_meter: 0.1
         rotation_per_radian: 0.2
-      max_observation_sigma: 0.1 # 观测标准差大于此的方向视为不可观（m，或 rad）
+      max_observation_sigma: 0.1 # 平移观测标准差阈值（m），大于此的方向视为不可观
+      max_rotation_sigma: 0.0 # 旋转观测标准差阈值（deg）；<= 0 时回退使用 max_observation_sigma (rad)
       chi2_thresholds: [13.3, 18.4, 22.7, 26.6, 30.2, 33.6] # 1~6 自由度，约 99.9% 分位点
 
-    # world -> odom 输出
+    # 输出：TF world -> odom 与 ~/localization_pose 按 period 发布；~/localization_state 变化时立即发布，否则按 state_period 心跳
     output:
       period: 0.02 # s
       stamp_offset: 0.1 # s
+      state_period: 1.0 # s
       max_translation_rate: 0.5 # m/s
       max_rotation_rate: 5.0 # deg/s
+
+    # 调试输出：~/origin_pointcloud（重定位局部地图）与 ~/mapped_pointcloud（最近接受的点云映射到 world 系）
+    debug:
+      publish_registration_clouds: true
+      period: 1.0 # s

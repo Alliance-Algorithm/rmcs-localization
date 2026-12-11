@@ -81,6 +81,8 @@ public:
         return registered_count() == states_map.size();
     }
 
+    [[nodiscard]] auto current() const noexcept -> state_type { return current_state; }
+
     auto start_on(state_type state) {
         current_state = state;
         current_event = nullptr;

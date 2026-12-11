@@ -58,7 +58,9 @@ find_package(pcl_conversions REQUIRED)
 find_package(pcl_ros REQUIRED)
 find_package(PCL REQUIRED COMPONENTS common io filters segmentation registration)
 find_package(rclcpp REQUIRED)
+find_package(rosidl_default_generators REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_eigen REQUIRED)
@@ -98,13 +100,28 @@ if(OpenMP_FOUND)
     target_link_libraries(rmcs_localization_core PUBLIC OpenMP::OpenMP_CXX)
 endif()
 
-# ROS 2 节点可执行文件（仅此层依赖 rclcpp 与 ROS 消息）
-add_executable(rmcs_localization
-    src/main.cc
-    src/app/config.cc
+# 对外接口：定位状态话题与重定位服务
+rosidl_generate_interfaces(${PROJECT_NAME}
+    msg/LocalizationState.msg
+    srv/Relocalize.srv
+    DEPENDENCIES std_msgs
 )
+rosidl_get_typesupport_target(rmcs_localization_interfaces ${PROJECT_NAME} rosidl_typesupport_cpp)
 
-ament_target_dependencies(rmcs_localization
+# ROS 2 节点可执行文件（仅 src/app/ 依赖 rclcpp 与 ROS 消息）
+# 可执行文件名与包名相同，CMake 目标名不能与 rosidl 生成的 ${PROJECT_NAME} 目标冲突
+add_executable(rmcs_localization_node
+    src/app/main.cc
+    src/app/config.cc
+    src/app/frontend_adapter.cc
+    src/app/localization_node.cc
+    src/app/publisher.cc
+    src/app/reset_coordinator.cc
+    src/app/trigger_service.cc
+)
+set_target_properties(rmcs_localization_node PROPERTIES OUTPUT_NAME rmcs_localization)
+
+ament_target_dependencies(rmcs_localization_node
     geometry_msgs
     nav_msgs
     pcl_conversions
@@ -118,11 +135,12 @@ ament_target_dependencies(rmcs_localization
     tf2_ros
 )
 
-target_link_libraries(rmcs_localization
+target_link_libraries(rmcs_localization_node
     rmcs_localization_core
+    ${rmcs_localization_interfaces}
 )
 
-install(TARGETS rmcs_localization
+install(TARGETS rmcs_localization_node
     DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -135,4 +153,5 @@ if(BUILD_TESTING)
     add_subdirectory(test)
 endif()
 
+ament_export_dependencies(rosidl_default_runtime)
 ament_package()
