@@ -24,3 +24,6 @@ target_link_libraries(test_loop_consistency rmcs_localization_core)
 
 ament_add_gtest(test_uwb_fusion test_uwb_fusion.cc)
 target_link_libraries(test_uwb_fusion rmcs_localization_core)
+
+ament_add_gtest(test_map_tools test_map_tools.cc)
+target_link_libraries(test_map_tools rmcs_map_cleanup)

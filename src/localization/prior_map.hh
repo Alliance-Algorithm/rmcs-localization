@@ -6,26 +6,36 @@
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 
+#include <filesystem>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
 namespace rmcs {
 
-// 先验地图：world 系下的 PCD，支持按半径裁剪局部子图
+// 先验地图：支持单个 .pcd 文件，或由离线工具生成的先验地图包目录（含 map.pcd 与可选 scan_context.bin）
 class PriorMap {
 public:
     using Point = pcl::PointXYZ;
     using PointCloud = pcl::PointCloud<Point>;
 
     explicit PriorMap(const std::string& path) {
-        if (pcl::io::loadPCDFile(path, *map) == -1) {
-            throw std::runtime_error("failed to load map pcd file");
+        const std::filesystem::path input{path};
+        std::filesystem::path pcd_path = input;
+        if (std::filesystem::is_directory(input)) {
+            bundle_dir_ = input;
+            pcd_path = input / "map.pcd";
+        }
+        if (pcl::io::loadPCDFile(pcd_path.string(), *map) == -1 || map->empty()) {
+            throw std::runtime_error("failed to load map pcd file: " + pcd_path.string());
         }
         kdtree.setInputCloud(map);
     }
 
     auto cloud() const -> const PointCloud& { return *map; }
+
+    auto bundle_dir() const -> const std::optional<std::filesystem::path>& { return bundle_dir_; }
 
     auto crop(const Eigen::Vector3f& center, double radius) const -> std::shared_ptr<PointCloud> {
         auto indices = pcl::Indices{};
@@ -41,6 +51,7 @@ public:
     }
 
 private:
+    std::optional<std::filesystem::path> bundle_dir_;
     std::shared_ptr<PointCloud> map = std::make_shared<PointCloud>();
     pcl::KdTreeFLANN<Point> kdtree;
 };

@@ -79,6 +79,7 @@ add_library(rmcs_localization_core STATIC
     src/localization/relocalizer.cc
     src/localization/tracker.cc
     src/mapping/keyframe_graph.cc
+    src/mapping/map_bundle.cc
     src/registration/pose_conditioning.cc
     src/registration/registration.cc
     src/registration/registration_quality.cc
@@ -140,7 +141,19 @@ target_link_libraries(rmcs_localization_node
     ${rmcs_localization_interfaces}
 )
 
-install(TARGETS rmcs_localization_node
+# 离线地图工具（零 ROS 依赖：动态残影清理 + 先验地图包/描述子生成）
+add_library(rmcs_map_cleanup STATIC
+    src/tools/cleanup_visibility.cc
+)
+target_link_libraries(rmcs_map_cleanup PUBLIC rmcs_localization_core)
+
+add_executable(clean_map_bundle src/tools/clean_map_bundle.cc)
+target_link_libraries(clean_map_bundle rmcs_map_cleanup)
+
+add_executable(build_pcd_map_bundle src/tools/build_pcd_map_bundle.cc)
+target_link_libraries(build_pcd_map_bundle rmcs_localization_core)
+
+install(TARGETS rmcs_localization_node clean_map_bundle build_pcd_map_bundle
     DESTINATION lib/${PROJECT_NAME}
 )
 

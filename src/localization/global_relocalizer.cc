@@ -25,20 +25,23 @@ struct Cell {
 
 } // namespace
 
-auto GlobalRelocalizer::initialize(const Config& config, const PriorMap& map) -> void {
-    config_ = config;
-    const auto resolution = config_.grid_resolution;
+auto GlobalRelocalizer::build_entries(
+    const PointCloud& map_cloud, const ScanContext::Config& descriptor_config,
+    float grid_resolution, std::optional<Bounds2D> bounds) -> std::vector<DescriptorEntry> {
+    if (map_cloud.empty() || grid_resolution <= 0.0f) {
+        return {};
+    }
 
     auto cloud = PointCloud{};
     auto voxel_grid = pcl::VoxelGrid<pcl::PointXYZ>{};
-    voxel_grid.setInputCloud(map.cloud().makeShared());
+    voxel_grid.setInputCloud(map_cloud.makeShared());
     voxel_grid.setLeafSize(0.2f, 0.2f, 0.2f);
     voxel_grid.filter(cloud);
 
     auto key = [&](const pcl::PointXYZ& point) {
         return std::pair{
-            static_cast<int>(std::floor(point.x / resolution)),
-            static_cast<int>(std::floor(point.y / resolution))};
+            static_cast<int>(std::floor(point.x / grid_resolution)),
+            static_cast<int>(std::floor(point.y / grid_resolution))};
     };
     auto hash = [](const std::pair<int, int>& k) {
         return std::hash<long long>{}((static_cast<long long>(k.first) << 32) ^ k.second);
@@ -57,16 +60,37 @@ auto GlobalRelocalizer::initialize(const Config& config, const PriorMap& map) ->
         }
     }
 
-    entries.clear();
+    std::vector<DescriptorEntry> result;
     for (const auto& [index, cell] : cells) {
         if (cell.obstacle_points >= kMaxObstaclePoints) {
             continue;
         }
-        const auto origin = Eigen::Vector3f{
-            (static_cast<float>(index.first) + 0.5f) * resolution,
-            (static_cast<float>(index.second) + 0.5f) * resolution, cell.ground};
-        entries.push_back({origin, ScanContext::make(cloud, origin, config_.descriptor)});
+        const float cx = (static_cast<float>(index.first) + 0.5f) * grid_resolution;
+        const float cy = (static_cast<float>(index.second) + 0.5f) * grid_resolution;
+        if (bounds
+            && (cx < bounds->x_min || cx > bounds->x_max || cy < bounds->y_min
+                || cy > bounds->y_max)) {
+            continue;
+        }
+        const auto origin = Eigen::Vector3f{cx, cy, cell.ground};
+        result.push_back({origin, ScanContext::make(cloud, origin, descriptor_config)});
     }
+    return result;
+}
+
+auto GlobalRelocalizer::initialize(const Config& config, const PriorMap& map) -> void {
+    config_ = config;
+    loaded_from_bundle_ = false;
+
+    if (const auto& dir = map.bundle_dir()) {
+        if (auto loaded = load_descriptor_bank(*dir / "scan_context.bin", config_.descriptor)) {
+            entries = std::move(*loaded);
+            loaded_from_bundle_ = true;
+            return;
+        }
+    }
+
+    entries = build_entries(map.cloud(), config_.descriptor, config_.grid_resolution);
 }
 
 auto GlobalRelocalizer::search(

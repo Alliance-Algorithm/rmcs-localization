@@ -52,10 +52,11 @@ LocalizationNode::LocalizationNode()
 
     log::info(
         "initialized with map=%s, %s, frames=(%s -> %s -> %s), mode=%s, "
-        "scan context descriptors=%zu, debug clouds=%s",
+        "scan context descriptors=%zu (%s), debug clouds=%s",
         config.map_path.c_str(), frontend.describe().c_str(), config.world_frame.c_str(),
         config.odom_frame.c_str(), config.base_frame.c_str(),
         prior_map ? "prior map" : "mapless", global_relocalizer.size(),
+        global_relocalizer.loaded_from_bundle() ? "bundle" : "generated",
         config.debug.publish_registration_clouds ? "on" : "off");
 
     using namespace std::chrono_literals;

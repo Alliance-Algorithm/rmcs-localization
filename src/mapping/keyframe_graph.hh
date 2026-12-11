@@ -2,6 +2,7 @@
 
 #include "common/lie.hh"
 #include "mapping/loop_consistency.hh"
+#include "mapping/map_bundle.hh"
 #include "registration/registration.hh"
 #include "registration/scan_context.hh"
 
@@ -9,6 +10,7 @@
 
 #include <cstddef>
 #include <expected>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -80,6 +82,9 @@ public:
     auto bridge(
         const PointCloud& scan, const Eigen::Isometry3f& odom_from_base,
         const Eigen::Isometry3f& estimate) -> Update;
+
+    // 导出当前关键帧轨迹为与 clean_map_bundle 兼容的地图包目录
+    auto save_bundle(const std::filesystem::path& directory, double map_voxel = 0.15) const -> void;
 
 private:
     struct Keyframe {

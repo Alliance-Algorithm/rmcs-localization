@@ -344,4 +344,19 @@ auto KeyframeGraph::latest_world_from_odom() const -> Eigen::Isometry3f {
     return to_float(latest.world_from_level * latest.odom_from_level.inverse());
 }
 
+auto KeyframeGraph::save_bundle(const std::filesystem::path& directory, double map_voxel) const
+    -> void {
+    std::vector<BundleKeyframe> out;
+    out.reserve(keyframes.size());
+    for (std::size_t i = 0; i < keyframes.size(); ++i) {
+        out.push_back({
+            .index = static_cast<int>(i),
+            .timestamp = static_cast<double>(i),
+            .pose = keyframes[i].world_from_level,
+            .cloud = keyframes[i].cloud,
+        });
+    }
+    save_keyframe_bundle(directory, out, map_voxel);
+}
+
 } // namespace rmcs

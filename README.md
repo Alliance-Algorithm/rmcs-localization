@@ -16,7 +16,7 @@ zsh -lc "build-rmcs --packages-select rmcs_localization"
 
 默认配置文件位于 `config/localization.yaml`，需要重点确认以下参数：
 
-- `map_path`：先验地图 `.pcd` 文件路径
+- `map_path`：先验地图 `.pcd` 文件路径，或离线生成的先验地图包目录（含 `map.pcd` 与 `scan_context.bin`，目录模式下启动时直接加载描述子库）
 - `frames.world` / `frames.odom` / `frames.base`：默认 `world` / `odom` / `base_link`
 - `frontend.*`：前端输入（点云 / 里程计话题、`odom -> base` 位姿来源、重置服务），切换 Point-LIO / ZLIO / 奥丁之眼只改这一段
 - `debug.publish_registration_clouds`：是否发布配准调试点云
@@ -78,6 +78,7 @@ src/
 ├── localization/    先验地图模式：重定位、跟踪、漂移滤波、5 态健康机
 ├── mapping/         无图模式：关键帧位姿图、回环与一致性校验
 ├── fusion/          可选多源融合插件（UWB 位置观测）
+├── tools/           离线地图工具（clean_map_bundle 动态残影清理、build_pcd_map_bundle 先验地图包生成）
 ├── output/          world -> odom 限速平滑输出
 └── util/            ROS 参数、日志、FIFO 服务等工具
 test/                基于 rmcs_localization_core 静态库的 GTest 单元测试
@@ -149,3 +150,24 @@ Point-LIO 短时间内很准，误差体现为 `world -> odom` 的缓慢漂移�
 - 更新：对信息矩阵做特征分解，只在标准差不超过 `filter.max_observation_sigma` 的方向上更新。贴墙、走廊等场景只丢弃弱方向，其余方向照常修正。
 - 门控：可观子空间内的马氏距离与对应自由度的卡方分位点比较。长时间没有观测、协方差变大后，允许的修正量自然放宽。
 - 融合结果由 `TransformSmoother` 按 `output.max_translation_rate` / `output.max_rotation_rate` 限速逼近。
+
+## 离线地图工具
+
+包内自带两个零 ROS 依赖的离线工具（移植自 `z-localization`，兼容其 `keyframes.txt` + `clouds/*.pcd` 关键帧包格式）：
+
+```bash
+# 1. 自动清理关键帧地图包中的动态残影（基于 FreeDOM 射线自由空间可见性）
+ros2 run rmcs_localization clean_map_bundle \
+  --in /path/to/raw_bundle \
+  --out /path/to/clean_bundle \
+  --lidar-origin 0 0 0 --voxel-resolution 0.2 --free-observations 3 --map-voxel 0.15
+
+# 2. 由精修后的 .pcd 生成先验地图包（map.pcd + 预计算 Scan Context 描述子 scan_context.bin）
+ros2 run rmcs_localization build_pcd_map_bundle \
+  --input /path/to/refined.pcd \
+  --out-bundle /path/to/prior_bundle \
+  --grid-resolution 1.0 --map-voxel 0.15 \
+  --sc-rings 20 --sc-sectors 60 --sc-max-radius 15.0 --sc-base-height 0.04
+```
+
+将 `config/localization.yaml` 中的 `map_path` 指向 `<prior_bundle>` 目录后，节点启动时直接加载 `map.pcd` 与 `scan_context.bin`，免去启动期全图遍历建库；若描述子参数与配置文件不一致则自动回退到在线生成。
