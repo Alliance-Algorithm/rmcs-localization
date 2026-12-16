@@ -156,6 +156,10 @@ Point-LIO 短时间内很准，误差体现为 `world -> odom` 的缓慢漂移�
 包内自带两个零 ROS 依赖的离线工具（移植自 `z-localization`，兼容其 `keyframes.txt` + `clouds/*.pcd` 关键帧包格式）：
 
 ```bash
+# 0. 无图模式建图时导出关键帧地图包（供 clean_map_bundle 使用；map_voxel < 0 跳过生成未清理的 map.pcd）
+ros2 service call /rmcs_localization/save_map_bundle rmcs_localization/srv/SaveMapBundle \
+  "{directory: '/path/to/raw_bundle', map_voxel: 0.15}"
+
 # 1. 自动清理关键帧地图包中的动态残影（基于 FreeDOM 射线自由空间可见性）
 ros2 run rmcs_localization clean_map_bundle \
   --in /path/to/raw_bundle \
@@ -163,6 +167,10 @@ ros2 run rmcs_localization clean_map_bundle \
   --lidar-origin 0 0 0 --voxel-resolution 0.2 --free-observations 3 --map-voxel 0.15
 
 # 2. 由精修后的 .pcd 生成先验地图包（map.pcd + 预计算 Scan Context 描述子 scan_context.bin）
+# 推荐使用主机一键脚本（自动从 config/localization.yaml 同步 Scan Context 参数）：
+build-map-bundle /path/to/refined.pcd
+
+# 或直接调用底层工具：
 ros2 run rmcs_localization build_pcd_map_bundle \
   --input /path/to/refined.pcd \
   --out-bundle /path/to/prior_bundle \

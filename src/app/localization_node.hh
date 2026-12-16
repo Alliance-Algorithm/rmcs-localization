@@ -19,6 +19,7 @@
 
 #include <Eigen/Geometry>
 #include <rclcpp/rclcpp.hpp>
+#include <rmcs_localization/srv/save_map_bundle.hpp>
 
 #include <cstdint>
 #include <expected>
@@ -89,6 +90,9 @@ private:
     auto finish_mapping(const MappingJob& job) -> void;
     auto start_loop_relocalization() -> void;
     auto finish_loop_relocalization(const MappingJob& job) -> State;
+    auto handle_save_map_bundle(
+        const std::shared_ptr<rmcs_localization::srv::SaveMapBundle::Request>& request,
+        const std::shared_ptr<rmcs_localization::srv::SaveMapBundle::Response>& response) -> void;
 
     auto start_tracking() -> void;
     auto finish_tracking(const TrackingJob& job) -> void;
@@ -133,6 +137,7 @@ private:
     ResetCoordinator reset;
     TriggerService trigger;
 
+    rclcpp::Service<rmcs_localization::srv::SaveMapBundle>::SharedPtr save_map_bundle_service;
     rclcpp::TimerBase::SharedPtr runtime_timer;
     rclcpp::TimerBase::SharedPtr output_timer;
 

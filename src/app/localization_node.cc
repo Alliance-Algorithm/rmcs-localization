@@ -8,8 +8,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <exception>
+#include <filesystem>
 #include <format>
 #include <numbers>
+#include <tuple>
 
 namespace rmcs::app {
 
@@ -49,6 +52,14 @@ LocalizationNode::LocalizationNode()
     smoother.initialize(config.smoother);
 
     register_states();
+
+    save_map_bundle_service = create_service<rmcs_localization::srv::SaveMapBundle>(
+        "~/save_map_bundle",
+        [this](
+            const std::shared_ptr<rmcs_localization::srv::SaveMapBundle::Request>& request,
+            const std::shared_ptr<rmcs_localization::srv::SaveMapBundle::Response>& response) {
+            handle_save_map_bundle(request, response);
+        });
 
     log::info(
         "initialized with map=%s, %s, frames=(%s -> %s -> %s), mode=%s, "
@@ -473,6 +484,60 @@ auto LocalizationNode::finish_loop_relocalization(const MappingJob& job) -> Stat
         log::warn("no loop found, bridged to the last trusted pose");
     }
     return State::MAPPING;
+}
+
+auto LocalizationNode::handle_save_map_bundle(
+    const std::shared_ptr<rmcs_localization::srv::SaveMapBundle::Request>& request,
+    const std::shared_ptr<rmcs_localization::srv::SaveMapBundle::Response>& response) -> void {
+    if (prior_map) {
+        response->success = false;
+        response->message = "save_map_bundle requires mapless mode (use_prior_map=false)";
+        log::warn("save_map_bundle rejected: %s", response->message.c_str());
+        return;
+    }
+    if (request->directory.empty()) {
+        response->success = false;
+        response->message = "directory must not be empty";
+        log::warn("save_map_bundle rejected: %s", response->message.c_str());
+        return;
+    }
+    if (!std::isfinite(request->map_voxel)) {
+        response->success = false;
+        response->message = "map_voxel must be finite";
+        log::warn("save_map_bundle rejected: %s", response->message.c_str());
+        return;
+    }
+
+    // 等待正在进行的关键帧/回环后台任务完成，避免与工作线程并发访问 keyframe_graph
+    if (mapping_job.valid()) {
+        mapping_job.wait();
+        const auto job = mapping_job.get();
+        if (fsm.current() == State::MAPPING) {
+            finish_mapping(job);
+        } else if (fsm.current() == State::LOOP_RELOCALIZING) {
+            std::ignore = finish_loop_relocalization(job);
+        }
+    }
+
+    if (keyframe_graph.size() == 0) {
+        response->success = false;
+        response->message = "no keyframes collected yet";
+        log::warn("save_map_bundle rejected: %s", response->message.c_str());
+        return;
+    }
+
+    try {
+        const auto out_dir = std::filesystem::path{request->directory};
+        keyframe_graph.save_bundle(out_dir, request->map_voxel);
+        response->success = true;
+        response->message = std::format(
+            "saved {} keyframes to {}", keyframe_graph.size(), out_dir.string());
+        log::info("save_map_bundle: %s", response->message.c_str());
+    } catch (const std::exception& e) {
+        response->success = false;
+        response->message = e.what();
+        log::error("save_map_bundle failed: %s", e.what());
+    }
 }
 
 auto LocalizationNode::start_tracking() -> void {

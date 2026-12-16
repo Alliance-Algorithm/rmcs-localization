@@ -1,0 +1,10 @@
+# 导出无图模式（use_prior_map=false）下的关键帧地图包（keyframes.txt + clouds/*.pcd + 可选 map.pcd）
+# 供 clean_map_bundle 离线清理动态残影
+
+# 输出目录路径（不存在时自动创建）
+string directory
+# 融合 map.pcd 体素边长 (m)：> 0 体素降采样，== 0 保留全部点，< 0 跳过生成 map.pcd
+float64 map_voxel 0.15
+---
+bool success
+string message

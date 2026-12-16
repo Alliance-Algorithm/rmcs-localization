@@ -105,6 +105,7 @@ endif()
 rosidl_generate_interfaces(${PROJECT_NAME}
     msg/LocalizationState.msg
     srv/Relocalize.srv
+    srv/SaveMapBundle.srv
     DEPENDENCIES std_msgs
 )
 rosidl_get_typesupport_target(rmcs_localization_interfaces ${PROJECT_NAME} rosidl_typesupport_cpp)
